@@ -34,6 +34,13 @@ class _Messages:
         inhoud = kw["messages"][0]["content"]          # tekst, of blokken (tekst + foto's)
         tekst = inhoud if isinstance(inhoud, str) else "\n".join(b.get("text", "") for b in inhoud if b["type"] == "text")
         invoer = kw["system"] + tekst
+        if "betaalwijzen" in schema and "toelichting" in schema:     # omzet koppelen (keuzes van Claude)
+            k = self.ouder.omzet_keuzes
+            if isinstance(k, list):                    # opeenvolgende antwoorden (herkansingen)
+                k = k.pop(0) if len(k) > 1 else k[0]
+            if callable(k):
+                k = k(json.loads(tekst))
+            return _antwoord(k or {"categorieen": [], "betaalwijzen": [], "toelichting": "demo"}, invoer)
         if "rapport_totalen" in schema:                # kassarapport lezen (omzet naar Asperion)
             k = self.ouder.kassa
             if k is not None:
@@ -141,8 +148,9 @@ def _nep_aanpassing(inv: dict) -> dict:
 
 class NepClaude:
     def __init__(self, koppel: dict | None = None, weiger: bool = False, verzin_bedrag: bool = False,
-                 uitlezing: Path | None = None, opname: Path | None = None, aanpassing=None, kassa=None):
+                 uitlezing: Path | None = None, opname: Path | None = None, aanpassing=None, kassa=None, omzet_keuzes=None):
         self.kassa = kassa           # vast antwoord (dict) of functie(tekst) -> dict voor 'kassarapport lezen'
+        self.omzet_keuzes = omzet_keuzes   # antwoord(en) voor 'omzet koppelen': dict, lijst (per poging) of functie
         self.uitlezing = uitlezing   # ander 'uitgelezen jaarverslag' (JSON) dan het MISTO-verslag 2024
         self.opname = opname         # koppelingen.json van een echte Claude-run: formules afspelen
         self.verzoeken: list[dict] = []

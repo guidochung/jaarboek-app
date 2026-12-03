@@ -89,6 +89,7 @@ Kassa-omzet van één maand → één kasboekboeking als FMUTAC-CSV voor Asperio
   Een onbekend formaat kan Claude lezen (`jaarboek/kassa_claude.py`, knop **Lees met Claude**, ca. $0,05 – $0,10). Daarna moet elk overgenomen bedrag letterlijk in het rapport staan; anders FOUT.
   Ook foto's (JPG/JPEG/PNG) leest Claude; ze worden rechtgezet en verkleind. Bij een foto zijn de bedragen niet automatisch na te lezen (LET OP); de sommen per btw-tarief en de betalingen blijven harde controles.
 - **Tussenformaat** (`Kassaomzet` in `jaarboek/omzet.py`): omzet per categorie (of per btw-tarief), betalingen per betaalwijze, fooi, overige inkomsten en het btw-overzicht van de kassa. Boeking, controles en CSV zijn voor elk kassasysteem gelijk.
+- **Claude kiest wat nog open is** (`jaarboek/omzet_claude.py`): een categorie zonder rekening of btw-tarief, een betaalwijze zonder tegenrekening, of welke betaalposten meetellen (bijv. e-commerce of ingecheckte reserveringen). Claude volgt `omzet_kantoorregels.txt` en de koppelingen van andere klanten. De code controleert; sluit de boeking niet, dan krijgt Claude de melding terug (max. 3 pogingen). De keuzes staan als LET OP met een reden en worden met de koppeling bewaard. Een bekende klant met een complete koppeling kost niets.
 - **Koppeling per klant**: categorie (+ tarief) → grootboekrekening, betaalwijze → tegenrekening, dagboek, boekstukprefix en boekingsstijl:
   - **uitgebreid**: elke betaalwijze apart (Bar Bellini)
   - **compact**: tegenkant per tegenrekening, overal dezelfde omschrijving

@@ -55,12 +55,20 @@ BETALINGEN = [
     ("reserveringen", "Reserveringen", "reserveringen", "reservations checked-in today"),
     ("cadeaubonnen", "Cadeaubonnen", "cadeaubonnen", "gift cards sold"),
 ]
+# Kolommen die óók betalingen kunnen zijn; per klant verschilt of het kantoor ze boekt (Ferry: e-commerce in
+# plaats van ingecheckte reserveringen). Standaard tellen ze niet mee; de koppeling of Claude beslist.
+KANDIDATEN = [
+    ("online", "E-commerce", "e-commerce", "total e-commerce paid"),
+    ("cadeaubonnen", "Cadeaubon betalingen", "cadeaubon betalingen", "gift card payments"),
+    ("", "Aanbetaald", "aanbetaald", "total pre-paid"),
+    ("", "Externe betalingen", "externe betalingen", "total external payments"),
+    ("", "Facturen betaald via extern", "facturen betaald via extern", "total invoices paid by external"),
+]
 NODIG_DAG = [k for *_, k in BETALINGEN] + ["total tip", "total other income"]
 # Kolommen die de boeking zouden veranderen maar niet in het voorbeeld zitten:
 # staat hier een bedrag, dan komt dat in het verschil terecht en melden we het.
-NIET_GEBOEKT = ["payment surcharge", "total pre-paid", "total external payments",
-                "total invoices paid by external", "gift card payments", "cash expenses", "bad debt",
-                "tips settled from cash", "total difference", "card difference", "cash difference"]
+NIET_GEBOEKT = ["payment surcharge", "cash expenses", "bad debt", "tips settled from cash", "total difference",
+                "card difference", "cash difference"]
 # Nederlandse export van hetzelfde kassasysteem -> Engelse kolomnaam
 _NL_KOLOMMEN = {
     "dag": "day", "naam": "name", "totaal overige inkomsten": "total other income",
@@ -251,6 +259,8 @@ def uit_dag_en_productrapport(dag: Dagrapport, prod: Productrapport) -> Kassaomz
     T = dag.totalen
     betalingen = [Betaalpost(label, euro_centen(T.get(k, NUL)), soort, oms)
                   for soort, label, oms, k in BETALINGEN if euro_centen(T.get(k, NUL))]
+    betalingen += [Betaalpost(label, euro_centen(T.get(k, NUL)), soort, oms, boeken=False)
+                   for soort, label, oms, k in KANDIDATEN if euro_centen(T.get(k, NUL))]
     totalen = {}
     for k in T:
         if m := re.fullmatch(r"net amount vat (\d+)%", k):

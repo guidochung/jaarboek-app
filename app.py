@@ -34,6 +34,7 @@ from jaarboek.doorrol import STAPPEN, DoorrolFout, bronnen, formule_tekst, pas_a
 from jaarboek.inlezen import InvoerFout  # noqa: E402
 from jaarboek.kassa_claude import is_foto, lees_met_claude  # noqa: E402
 from jaarboek.kassalezers import lees_omzet  # noqa: E402
+from jaarboek.omzet_claude import heeft_keuzes, vul_aan_met_claude, voorbeelden_uit_koppelingen  # noqa: E402
 from jaarboek.omzet import (BEDRAGEN, NUL, STIJLEN, TEGENREKENING_LABELS, OmzetFout,  # noqa: E402
                             OnbekendFormaat, OnvolledigeInvoer, asperion_weergave, bewaar_koppeling, btw_uit_bruto,
                             euro_nl, koppeling_uit_json, laad_koppeling, maak_boeking, naar_fmutac, prefix_uit_naam,
@@ -272,6 +273,38 @@ def _lees_met_claude(invoer, sig: str, soort: str, melding: str, ai) -> bool:
     return True
 
 
+def _claude_keuzes(kassa, koppeling: dict, sleutel: str, ai):
+    """Valt er iets te kiezen (categorie zonder rekening, betaalpost zonder tegenrekening …), dan kiest Claude.
+
+    Eén keer per upload en koppeling (bewaard in de sessie). Zonder sleutel: melding, en de app werkt zoals vroeger.
+    """
+    if not heeft_keuzes(kassa, koppeling):
+        return None
+    cache = st.session_state.setdefault("oz_keuzes", {})
+    if sleutel in cache:
+        return cache[sleutel]
+    if ai is None:
+        st.info("Deze klant heeft nog categorieën of betaalwijzen zonder rekening. Vul in de zijbalk een Claude "
+                "API-sleutel in, dan kiest Claude ze (volgens de kantoorregels en eerdere koppelingen), of vul ze "
+                "hieronder zelf in.", icon=":material/auto_awesome:")
+        return None
+    andere = []
+    for pad in sorted(OMZET_KLANTEN.glob("*.json")) if OMZET_KLANTEN.exists() else []:
+        if pad.stem != _slug(kassa.bedrijf):
+            try:
+                andere.append(json.loads(pad.read_text(encoding="utf-8")))
+            except ValueError:
+                continue
+    with st.spinner("Claude kiest rekeningen voor wat nog onbekend is …"):
+        try:
+            aanvulling = vul_aan_met_claude(kassa, koppeling, ai, voorbeelden_uit_koppelingen(andere))
+        except AIFout as e:
+            st.warning(f"Claude kon de keuzes niet maken: {e} Vul ze hieronder zelf in.", icon=":material/warning:")
+            return None
+    cache[sleutel] = aanvulling
+    return aanvulling
+
+
 def pagina_omzet(ai) -> None:
     st.html('<p class="jb-kop">Omzet naar Asperion</p>'
             '<p class="jb-intro">Upload de omzetrapporten van één maand uit de kassa (Excel, PDF of foto). Per kassacategorie '
@@ -319,6 +352,10 @@ def pagina_omzet(ai) -> None:
 
     koppeling, bron = _koppeling_voor(kassa.bedrijf)
     sleutel = f"{_slug(kassa.bedrijf)}_{st.session_state.get('oz_versie', 0)}"
+    aanvulling = _claude_keuzes(kassa, koppeling, f"{sig}_{sleutel}", ai)
+    if aanvulling is not None:
+        koppeling, bron = aanvulling.koppeling, f"{bron}, aangevuld door Claude"
+    door_claude = {k["naam"] for k in (aanvulling.keuzes if aanvulling else [])}
     st.divider()
     # Plekken in volgorde op de pagina; gevuld in de volgorde waarin ze van elkaar afhangen
     kop, koppel_plek, betaal_plek, controle_plek, regels_plek, instel_plek = (st.container() for _ in range(6))
@@ -375,7 +412,9 @@ def pagina_omzet(ai) -> None:
                             "Btw": "Rest" if r.rest else ("" if r.tarief is None else f"{r.tarief}%"),
                             "Omschrijving": r.omschrijving, "Grootboek": r.rekening, "Incl. btw": euro_nl(r.bruto),
                             "Btw-bedrag": "" if r.rest or r.tarief is None else euro_nl(r.btw),
-                            "Status": "" if r.bekend else "Nieuw"} for r in voorstel])
+                            "Status": "Claude" if r.categorie in door_claude or
+                            f"{r.categorie} {r.tarief}%" in door_claude else ("" if r.bekend else "Nieuw")}
+                           for r in voorstel])
         bewerkt = st.data_editor(
             df, key=f"oz_editor_{sig}_{sleutel}", hide_index=True, width="stretch", num_rows="fixed",
             disabled=["Kassacategorie", "Incl. btw", "Btw-bedrag", "Status"] + ([] if vrij else ["Btw"]),
@@ -398,23 +437,31 @@ def pagina_omzet(ai) -> None:
             r.netto = r.bruto - r.btw
 
     # Koppeltabel: tegenrekening per betaalwijze
-    herkomst = {"koppeling": "Koppeling", "standaard": "Standaard", "nieuw": "Nieuw"}
+    herkomst = {"koppeling": "Koppeling", "standaard": "Standaard", "nieuw": "Nieuw", "kandidaat": "Kandidaat"}
     open_b = any(b.herkomst == "nieuw" for b in betaal)
     with betaal_plek, st.expander(f"Koppeling betaalwijzen · {len(betaal)}", expanded=open_b, icon=":material/payments:"):
-        st.caption("Tegenrekening per betaalwijze uit het rapport. 'Standaard' komt uit de standaard-tegenrekening "
-                   "voor die soort (instellingen onderaan); een andere rekening wordt per betaalwijze bewaard.")
+        st.caption("Tegenrekening per betaalwijze uit het rapport, en of hij meetelt. 'Standaard' komt uit de "
+                   "standaard-tegenrekening voor die soort (instellingen onderaan); 'Kandidaat' (zoals e-commerce) telt "
+                   "alleen mee als je dat aanvinkt of Claude het kiest. Keuzes worden per betaalwijze bewaard.")
         df = pd.DataFrame([{"Betaalwijze": b.naam, "Soort": TEGENREKENING_LABELS.get(b.soort, "onbekend"),
-                            "Bedrag": euro_nl(b.bedrag), "Tegenrekening": b.rekening, "Herkomst": herkomst[b.herkomst]}
-                           for b in betaal], columns=["Betaalwijze", "Soort", "Bedrag", "Tegenrekening", "Herkomst"])
+                            "Bedrag": euro_nl(b.bedrag), "Telt mee": b.boeken, "Tegenrekening": b.rekening,
+                            "Herkomst": "Claude" if b.naam in door_claude else herkomst[b.herkomst]} for b in betaal],
+                          columns=["Betaalwijze", "Soort", "Bedrag", "Telt mee", "Tegenrekening", "Herkomst"])
         bewerkt = st.data_editor(
             df, key=f"oz_betaal_{sig}_{sleutel}", hide_index=True, width="stretch", num_rows="fixed",
             disabled=["Betaalwijze", "Soort", "Bedrag", "Herkomst"],
             column_config={"Tegenrekening": st.column_config.TextColumn(validate=r"^\d+$", help="Rekeningnummer in Asperion"),
+                           "Telt mee": st.column_config.CheckboxColumn(help="Telt deze betaalpost mee in de boeking?"),
                            "Bedrag": st.column_config.TextColumn(alignment="right")})
     for b, (_, rij) in zip(betaal, bewerkt.iterrows()):
         b.rekening = str(rij["Tegenrekening"] or "").strip()
+        b.boeken = bool(rij["Telt mee"])
 
     b = maak_boeking(kassa, voorstel, koppeling, betaal, boekstuk)
+    if aanvulling is not None and aanvulling.keuzes:
+        b.controles.insert(0, {"status": "LET OP", "controle": "Keuzes van Claude",
+                               "detail": "; ".join(f"{k['naam']}: {k['keuze']} ({k['reden']})" for k in aanvulling.keuzes)
+                               + (f" · toelichting: {aanvulling.toelichting}" if aanvulling.toelichting else "")})
     nieuwe_koppeling = json.dumps(bewaar_koppeling(koppeling, voorstel, betaal), indent=2, ensure_ascii=False)
 
     with kop:

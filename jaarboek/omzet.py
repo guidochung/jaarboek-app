@@ -84,6 +84,7 @@ class Betaalpost:
     bedrag: Decimal
     soort: str = ""                 # standaardsoort (BETAALSOORTEN) of '' als onbekend
     omschrijving: str = ""          # tekst in de uitgebreide boekingsstijl, bijv. 'pinbetalingen'
+    boeken: bool = True             # False: kandidaat (bijv. e-commerce); de koppeling of Claude beslist
 
 
 @dataclass
@@ -185,6 +186,7 @@ def koppeling_uit_json(tekst: str | bytes) -> dict:
         if not isinstance(b, dict) or not b.get("betaalwijze"):
             raise OmzetFout("Elke betaalwijze in de koppeling heeft minimaal een 'betaalwijze' nodig.")
         b["rekening"] = str(b.get("rekening") or "")
+        b["boeken"] = b.get("boeken", True) is not False
     if basis.get("stijl", "uitgebreid") not in STIJLEN:
         raise OmzetFout(f"Onbekende boekingsstijl '{basis['stijl']}' (kies uit: {', '.join(STIJLEN)}).")
     if basis.get("bedragen", "incl") not in BEDRAGEN:
@@ -214,7 +216,8 @@ class Betaalregel:
     omschrijving: str
     bedrag: Decimal
     rekening: str
-    herkomst: str                   # 'koppeling', 'standaard' of 'nieuw'
+    herkomst: str                   # 'koppeling', 'standaard', 'nieuw' of 'kandidaat'
+    boeken: bool = True             # telt mee in de boeking
 
 
 def _tarief_volgorde(t: int | None):
@@ -305,16 +308,21 @@ def _tegenrekeningen(koppeling: dict) -> dict:
 
 def stel_betalingen_voor(kassa: Kassaomzet, koppeling: dict) -> list[Betaalregel]:
     """Tegenrekening per betaalwijze: eerst de koppeling van de klant, dan de standaard voor de soort."""
-    tabel = {_norm(b["betaalwijze"]): str(b.get("rekening") or "").strip()
-             for b in koppeling.get("betaalwijzen", []) if isinstance(b, dict) and b.get("betaalwijze")}
+    tabel = {_norm(b["betaalwijze"]): b for b in koppeling.get("betaalwijzen", [])
+             if isinstance(b, dict) and b.get("betaalwijze")}
     teg = _tegenrekeningen(koppeling)
     uit = []
     for b in kassa.betalingen:
         oms = b.omschrijving or b.naam.lower()
-        if _norm(b.naam) in tabel:
-            uit.append(Betaalregel(b.naam, b.soort, oms, euro_centen(b.bedrag), tabel[_norm(b.naam)], "koppeling"))
-        elif b.soort and str(teg.get(b.soort) or "").strip():
-            uit.append(Betaalregel(b.naam, b.soort, oms, euro_centen(b.bedrag), str(teg[b.soort]).strip(), "standaard"))
+        standaard = str(teg.get(b.soort) or "").strip() if b.soort else ""
+        if (k := tabel.get(_norm(b.naam))) is not None:
+            boeken = bool(k.get("boeken", True))
+            rek = str(k.get("rekening") or "").strip() or (standaard if boeken else "")
+            uit.append(Betaalregel(b.naam, b.soort, oms, euro_centen(b.bedrag), rek, "koppeling", boeken))
+        elif not b.boeken:                                   # kandidaat waar nog niemand over besliste
+            uit.append(Betaalregel(b.naam, b.soort, oms, euro_centen(b.bedrag), standaard, "kandidaat", False))
+        elif standaard:
+            uit.append(Betaalregel(b.naam, b.soort, oms, euro_centen(b.bedrag), standaard, "standaard"))
         else:
             uit.append(Betaalregel(b.naam, b.soort, oms, euro_centen(b.bedrag), "", "nieuw"))
     return uit
@@ -354,13 +362,15 @@ def bewaar_koppeling(koppeling: dict, regels: list[Koppelregel], betaalregels: l
     betaal = nieuw.setdefault("betaalwijzen", [])
     for b in betaalregels:
         rek = b.rekening.strip()
-        if not rek:
-            continue
         bestaand = next((x for x in betaal if _norm(x.get("betaalwijze")) == _norm(b.naam)), None)
         if bestaand is not None:
-            bestaand["rekening"] = rek
-        elif rek != str(teg.get(b.soort) or "").strip():          # wijkt af van de standaard voor deze soort
-            betaal.append({"betaalwijze": b.naam, "rekening": rek})
+            bestaand.update(rekening=rek, boeken=b.boeken)
+        elif b.herkomst == "kandidaat" and not b.boeken:
+            continue                                         # nog niet over beslist: niets bewaren
+        elif b.herkomst == "kandidaat" or not b.boeken or (rek and rek != str(teg.get(b.soort) or "").strip()):
+            betaal.append({"betaalwijze": b.naam, "rekening": rek, "boeken": b.boeken})
+    for x in betaal:
+        x.setdefault("boeken", True)
     return nieuw
 
 
@@ -459,6 +469,8 @@ def maak_boeking(kassa: Kassaomzet, regels: list[Koppelregel], koppeling: dict,
     zonder_tarief = [r for r in regels if r.tarief is None and not r.rest]
     regels, rest_controles = verdeel_rest(regels, kassa)
 
+    niet_betaald = [b for b in betaalregels if not b.boeken and b.bedrag]
+    betaalregels = [b for b in betaalregels if b.boeken]
     betaald = sum((b.bedrag for b in betaalregels), NUL)
     fooi, overige = euro_centen(kassa.fooi), euro_centen(kassa.overige)
     omzet = sum((r.bruto for r in regels), NUL)
@@ -578,9 +590,11 @@ def maak_boeking(kassa: Kassaomzet, regels: list[Koppelregel], koppeling: dict,
              f"{euro_nl(verschil)} op {teg['verschil']}: betalingen {euro_nl(betaald)} min omzet incl. btw "
              f"{euro_nl(omzet)}, fooi {euro_nl(fooi)} en overige inkomsten {euro_nl(overige)}")
     los = [(k, euro_centen(v)) for k, v in kassa.niet_geboekt if euro_centen(v)]
+    extra = ("; betaalposten die niet meetellen: " + ", ".join(f"{b.naam} {euro_nl(b.bedrag)}" for b in niet_betaald)
+             if niet_betaald else "")
     controle(controles, "OK" if not los else "LET OP", "Niet geboekte posten in het rapport",
-             "geen bedragen in posten die niet geboekt worden" if not los else
-             "niet apart geboekt: " + ", ".join(f"{k} {euro_nl(v)}" for k, v in los))
+             ("geen bedragen in posten die niet geboekt worden" if not los else
+              "niet apart geboekt: " + ", ".join(f"{k} {euro_nl(v)}" for k, v in los)) + extra)
 
     return Boeking(kassa.bedrijf, kassa.start, kassa.eind, boekstuk, str(koppeling.get("dagboek") or "10").strip(), br,
                    controles, omzet, sum((r.btw for r in regels), NUL), betaald, fooi, overige, verschil,

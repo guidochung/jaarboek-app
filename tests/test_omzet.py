@@ -90,7 +90,8 @@ def test_bellini_juli_nederlandse_export():
     assert not b.fout and status["Rapporten horen bij elkaar"] == "OK"
     assert status["Omzet 9% gelijk aan dagrapport"] == status["Omzet 21% gelijk aan dagrapport"] == "OK"
     assert b.verschil == D("-161.01") and status["Niet geboekte posten in het rapport"] == "LET OP"
-    assert dict(k.niet_geboekt)["Cadeaubon betalingen"] == D("300.00")
+    kandidaat = next(b for b in k.betalingen if b.naam == "Cadeaubon betalingen")       # telt niet vanzelf mee
+    assert (kandidaat.bedrag, kandidaat.boeken) == (D("300.00"), False)
 
 
 def test_onbekende_categorie_blokkeert(bellini):
@@ -152,7 +153,7 @@ def test_betaalwijze_koppeling_gaat_voor_standaard(bellini):
                                                                       ("Contant", "1255", "standaard")]
     betaal[1].rekening = "1250"
     nieuw = bewaar_koppeling(k, [], betaal)
-    assert nieuw["betaalwijzen"] == [{"betaalwijze": "Contant", "rekening": "1250"}]   # alleen wat afwijkt
+    assert nieuw["betaalwijzen"] == [{"betaalwijze": "Contant", "rekening": "1250", "boeken": True}]   # alleen wat afwijkt
     contant = stel_betalingen_voor(bellini, nieuw)[1]
     assert (contant.rekening, contant.herkomst) == ("1250", "koppeling")
 

@@ -1,0 +1,24 @@
+Kantoorregels voor de omzetboeking (van de boekhouder). Claude volgt deze bij een categorie of betaalwijze
+die nog geen rekening heeft. Een bestaande koppeling van de klant gaat altijd voor.
+
+Grootboekrekeningen omzet:
+- Bier 21% - 8000
+- Alles wat te maken heeft met eten - 8100
+- Cocktails 21% - 8020
+- Virgin Cocktails 9% - 8050
+- Divers 21% - 8080
+- Frisdrank - 8050
+- Sterke drank - 8020
+- Warme dranken (koffie/thee/matcha) - 8070
+- Wijn (rode/witte/rosé/cava/champagne) - 8030
+- Other 9% - 8090
+- Other 21% - 8080
+
+Alle producten van een categorie samen op één regel (voorbeeld: alles bij Lunch hoort bij 8100, met omschrijving
+'Lunch'). Bij alles de btw erbij; de boeking moet in Asperion in te lezen zijn als FMUTAC-CSV.
+
+Betalingen en tegenkant:
+- Alle omzet staat credit, alle betalingen debet; de betalingen moeten samen gelijk zijn aan de omzet (plus fooi
+  en overige inkomsten die in de betalingen zitten). Wat overblijft is het verschil.
+- Cadeaubonnen apart op de rekening voor cadeaubonnen; pin, creditcard en overige betaalwijzen samen als
+  pinbetalingen (1255), tenzij de koppeling van de klant iets anders zegt.
