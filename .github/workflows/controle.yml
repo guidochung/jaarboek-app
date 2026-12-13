@@ -23,3 +23,35 @@ jobs:
             useradd -m appuser
             su appuser -c "cd /app && python deploy/rooktest.py && python deploy/start_app.py"
           '
+
+  # Doe na wat Render doet: het Docker-image bouwen en starten met een Postgres-database.
+  render:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: jaarboek
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: jaarboek
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U jaarboek" --health-interval 2s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Image bouwen
+        run: docker build -t jaarboek .
+      - name: Opslag- en inlogtests tegen Postgres (in het image)
+        run: |
+          docker run --rm --network host -v "$PWD/tests:/home/user/app/tests:ro" \
+            -e JAARBOEK_TEST_DATABASE_URL=postgresql://jaarboek:test@localhost:5432/jaarboek jaarboek \
+            sh -c "pip install -q --user pytest && python -m pytest -q -p no:cacheprovider tests/test_opslag.py tests/test_app.py -k 'opslag or postgres'"
+      - name: Chromium in het image
+        run: docker run --rm jaarboek python deploy/rooktest.py
+      - name: App starten zoals op Render
+        run: |
+          docker run -d --name app --network host -e PORT=10000 \
+            -e DATABASE_URL=postgresql://jaarboek:test@localhost:5432/jaarboek \
+            -e JAARBOEK_BEHEERDER_EMAIL=ci@example.com -e JAARBOEK_BEHEERDER_WACHTWOORD=ci-wachtwoord-123 jaarboek
+          for i in $(seq 60); do curl -fs localhost:10000/_stcore/health && break; sleep 1; done
+          curl -fs localhost:10000/_stcore/health || (docker logs app; exit 1)

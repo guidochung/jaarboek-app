@@ -32,15 +32,17 @@ from jaarboek.ai import MODEL, AIFout, ClaudeAI  # noqa: E402
 from jaarboek.dossier import laad_kantoor  # noqa: E402
 from jaarboek.doorrol import STAPPEN, DoorrolFout, bronnen, formule_tekst, pas_aan, rol_door  # noqa: E402
 from jaarboek.inlezen import InvoerFout  # noqa: E402
-from jaarboek.kassa_claude import is_foto, lees_met_claude  # noqa: E402
+from jaarboek.kassa_claude import is_foto, kassa_problemen, lees_met_claude  # noqa: E402
 from jaarboek.kassalezers import lees_omzet  # noqa: E402
 from jaarboek.omzet_claude import heeft_keuzes, vul_aan_met_claude, voorbeelden_uit_koppelingen  # noqa: E402
 from jaarboek.omzet import (BEDRAGEN, NUL, STIJLEN, TEGENREKENING_LABELS, OmzetFout,  # noqa: E402
                             OnbekendFormaat, OnvolledigeInvoer, asperion_weergave, bewaar_koppeling, btw_uit_bruto,
                             euro_nl, koppeling_uit_json, laad_koppeling, maak_boeking, naar_fmutac, prefix_uit_naam,
-                            standaard_boekstuk, stel_betalingen_voor, stel_koppeling_voor)
+                            standaard_boekstuk, stel_betalingen_voor, stel_koppeling_voor, zoek_klant)
+from jaarboek.opslag import Opslag, OpslagFout  # noqa: E402
 from jaarboek.render import RenderFout, pdf_pagina  # noqa: E402
 from jaarboek.structuur import MAANDEN, fmt  # noqa: E402
+import dossier_ui  # noqa: E402
 
 KANTOOR_PAD = Path(os.environ.get("JAARBOEK_KANTOOR", KANTOOR_BESTAND))
 CONTAINER = bool(os.environ.get("JAARBOEK_CONTAINER")) or sys.platform.startswith("linux")   # gehost
@@ -209,8 +211,9 @@ def toon_gebruik(ai) -> None:
 # --------------------------------------------------------------------------
 # Omzet naar Asperion: kassarapporten -> kasboekboeking (FMUTAC-CSV); vaste lezers, Claude als vangnet
 # --------------------------------------------------------------------------
-JAARVERSLAG, OMZET = "Jaarverslag", "Omzet naar Asperion"
-ONDERTITEL = {JAARVERSLAG: "Jaarverslag uit de Asperion-balans", OMZET: "Kassa-omzet naar Asperion"}
+JAARVERSLAG, OMZET, DOSSIER = "Jaarverslag", "Omzet naar Asperion", "Dossier"
+ONDERTITEL = {JAARVERSLAG: "Jaarverslag uit de Asperion-balans", OMZET: "Kassa-omzet naar Asperion",
+              DOSSIER: "Bedrijven en jaarverslagen"}
 OMZET_KLANTEN = Path(os.environ.get("JAARBOEK_KLANTEN", KLANTEN)) / "omzet"    # lokaal bewaarde koppelingen
 
 
@@ -232,45 +235,86 @@ def _lees_kassa(bestanden: tuple[tuple[str, bytes], ...]):
         return None, "fout", str(e)
 
 
+def _bewaarde_koppelingen() -> dict[str, tuple[str, str]]:
+    """{slug: (naam, koppeling-JSON)}: uit de database van het kantoor, of (zonder database) uit klanten/omzet/."""
+    if OPSLAG is not None:
+        return OPSLAG.omzet_koppelingen(GEBRUIKER.kantoor_id)
+    if not OMZET_KLANTEN.exists():
+        return {}
+    return {p.stem: (p.stem, p.read_text(encoding="utf-8")) for p in sorted(OMZET_KLANTEN.glob("*.json"))}
+
+
+def _klant_slug(bedrijf: str) -> str:
+    """Sleutel van de klant; een bewaarde klant met een iets andere schrijfwijze telt ook."""
+    eigen, bewaard = _slug(bedrijf), _bewaarde_koppelingen()
+    if not bewaard or eigen in bewaard:
+        return eigen
+    return zoek_klant(bedrijf, list(bewaard)) or eigen
+
+
+def _bewaar_omzet_koppeling(bedrijf: str, tekst: str) -> str:
+    """-> naam waaronder hij bewaard is."""
+    if OPSLAG is not None:
+        kid = GEBRUIKER.kantoor_id
+        slug = _klant_slug(bedrijf)
+        b = next((b for b in OPSLAG.bedrijven(kid) if b["slug"] == slug), None) or \
+            OPSLAG.vind_of_maak_bedrijf(kid, bedrijf)
+        OPSLAG.bewaar_omzet_koppeling(kid, b["id"], tekst, GEBRUIKER.id)
+        return b["naam"]
+    OMZET_KLANTEN.mkdir(parents=True, exist_ok=True)
+    (OMZET_KLANTEN / f"{_klant_slug(bedrijf)}.json").write_text(tekst + "\n", encoding="utf-8")
+    return bedrijf
+
+
 def _koppeling_voor(bedrijf: str) -> tuple[dict, str]:
-    """Geüploade koppeling gaat voor; anders de lokaal bewaarde van deze klant; anders de standaard."""
+    """Geüploade koppeling gaat voor; anders de bewaarde van deze klant; anders de standaard."""
     up = st.session_state.get("oz_upload")
     if up:
         return copy.deepcopy(up["koppeling"]), f"geüpload ({up['naam']})"
-    pad = OMZET_KLANTEN / f"{_slug(bedrijf)}.json"
-    if pad.exists():
+    slug = _klant_slug(bedrijf)
+    bewaard = _bewaarde_koppelingen().get(slug)
+    if bewaard:
+        naam, tekst = bewaard
         try:
-            return koppeling_uit_json(pad.read_text(encoding="utf-8")), f"bewaard voor {bedrijf}"
+            return (koppeling_uit_json(tekst),
+                    f"bewaard voor {naam}" if slug == _slug(bedrijf) else
+                    f"bewaard als '{naam}' (in het rapport: {bedrijf})")
         except OmzetFout as e:
             st.warning(f"De bewaarde koppeling voor {bedrijf} is onleesbaar ({e}); de standaard wordt gebruikt.",
                        icon=":material/warning:")
     return laad_koppeling(), "standaard"
 
 
-def _lees_met_claude(invoer, sig: str, soort: str, melding: str, ai) -> bool:
-    """Onbekend formaat (of de vaste lezer faalt): Claude laten lezen, alleen na een klik. True = gelezen."""
-    foto = any(is_foto(d) for _, d in invoer)
-    st.warning((melding if soort == "onbekend" else f"De vaste lezer loopt vast: {melding}")
-               + (" Claude leest de foto; daarna controleert de app of de bedragen optellen (per btw-tarief en tegen "
-                  "de betalingen)." if foto else
-                  " Claude kan het rapport lezen; daarna controleert de app elk bedrag tegen het rapport."),
-               icon=":material/help:")
+def _claude_lezing(invoer, sig: str, ai):
+    """Claude leest het rapport (met herkansingen); één keer per upload, ook een fout wordt onthouden.
+    -> (Kassaomzet of None, foutmelding)."""
+    cache = st.session_state.setdefault("oz_claude", {})
+    if sig not in cache:
+        foto = any(is_foto(d) for _, d in invoer)
+        with st.spinner("Claude leest " + ("de foto('s)" if foto else "het kassarapport")
+                        + " en controleert de bedragen …"):
+            try:
+                cache[sig] = (lees_met_claude(list(invoer), ai), "")
+            except (OmzetFout, AIFout) as e:
+                cache[sig] = (None, str(e))
+    return cache[sig]
+
+
+def _lees_met_claude(invoer, sig: str, soort: str, melding: str, ai):
+    """Onbekend formaat (of de vaste lezer loopt vast): Claude leest het rapport. -> Kassaomzet of None."""
     if ai is None:
+        st.warning((melding if soort == "onbekend" else f"De vaste lezer loopt vast: {melding}")
+                   + " Claude kan het rapport lezen; daarna controleert de app elk bedrag.", icon=":material/help:")
         st.caption("Vul in de zijbalk een Claude API-sleutel in om het rapport door Claude te laten lezen "
-                   "(ongeveer \\$0,05 tot \\$0,10 per maand).")
-        return False
-    if not st.button("Lees met Claude", type="primary", icon=":material/auto_awesome:", key=f"oz_claude_{sig}"):
-        st.caption("Eén verzoek aan Claude, ongeveer \\$0,05 tot \\$0,10.")
-        return False
-    with st.spinner("Claude leest het kassarapport …"):
-        try:
-            kassa = lees_met_claude(list(invoer), ai)
-        except (OmzetFout, AIFout) as e:
-            st.error(str(e), icon=":material/error:")
-            return False
-    st.session_state.setdefault("oz_claude", {})[sig] = kassa
-    st.rerun()                                       # opnieuw opbouwen zonder de melding en de knop
-    return True
+                   "(ongeveer \\$0,05 tot \\$0,30 per maand).")
+        return None
+    kassa, fout = _claude_lezing(invoer, sig, ai)
+    if kassa is None:
+        st.error(f"Claude kon het rapport niet lezen: {fout}", icon=":material/error:")
+        if st.button("Opnieuw proberen", icon=":material/refresh:", key=f"oz_opnieuw_{sig}"):
+            st.session_state["oz_claude"].pop(sig, None)
+            st.rerun()
+    return kassa
 
 
 def _claude_keuzes(kassa, koppeling: dict, sleutel: str, ai):
@@ -288,11 +332,11 @@ def _claude_keuzes(kassa, koppeling: dict, sleutel: str, ai):
                 "API-sleutel in, dan kiest Claude ze (volgens de kantoorregels en eerdere koppelingen), of vul ze "
                 "hieronder zelf in.", icon=":material/auto_awesome:")
         return None
-    andere = []
-    for pad in sorted(OMZET_KLANTEN.glob("*.json")) if OMZET_KLANTEN.exists() else []:
-        if pad.stem != _slug(kassa.bedrijf):
+    andere, eigen = [], _klant_slug(kassa.bedrijf)
+    for slug, (_, tekst) in _bewaarde_koppelingen().items():
+        if slug != eigen:
             try:
-                andere.append(json.loads(pad.read_text(encoding="utf-8")))
+                andere.append(json.loads(tekst))
             except ValueError:
                 continue
     with st.spinner("Claude kiest rekeningen voor wat nog onbekend is …"):
@@ -343,15 +387,23 @@ def pagina_omzet(ai) -> None:
     if probleem == "onvolledig":
         st.caption(f"Nog nodig: {melding}")
         return
+    vaste_lezer = ""
     if kassa is None:
-        kassa = st.session_state.get("oz_claude", {}).get(sig)
-    if kassa is None:
-        if not _lees_met_claude(invoer, sig, probleem, melding, ai):
+        kassa = _lees_met_claude(invoer, sig, probleem, melding, ai)
+        if kassa is None:
             return
-        kassa = st.session_state["oz_claude"][sig]
+        vaste_lezer = (f"De vaste lezer kon dit rapport niet lezen ({melding})" if probleem == "fout" else
+                       "Onbekend kassaformaat") + "; Claude heeft het gelezen."
+    elif ai is not None and kassa_problemen(kassa)[0]:
+        # De vaste lezer vindt iets dat niet klopt: Claude leest mee en de beste lezing wordt gebruikt
+        hard = kassa_problemen(kassa)[0]
+        tweede, _ = _claude_lezing(invoer, sig, ai)
+        if tweede is not None and len(kassa_problemen(tweede)[0]) < len(hard):
+            kassa, vaste_lezer = tweede, ("De vaste lezer gaf: " + " · ".join(hard)
+                                          + ". Claude heeft het rapport gelezen en dat klopt wel; die lezing is gebruikt.")
 
     koppeling, bron = _koppeling_voor(kassa.bedrijf)
-    sleutel = f"{_slug(kassa.bedrijf)}_{st.session_state.get('oz_versie', 0)}"
+    sleutel = f"{_klant_slug(kassa.bedrijf)}_{st.session_state.get('oz_versie', 0)}"
     aanvulling = _claude_keuzes(kassa, koppeling, f"{sig}_{sleutel}", ai)
     if aanvulling is not None:
         koppeling, bron = aanvulling.koppeling, f"{bron}, aangevuld door Claude"
@@ -470,25 +522,35 @@ def pagina_omzet(ai) -> None:
                 f'{b.eind.year} · {html.escape(b.bedrijf)}</div><div class="jb-hero-sub">Boekstuk {html.escape(b.boekstuk)}'
                 f' · dagboek {html.escape(b.dagboek)} · {len(b.regels) - 1} boekingsregels · boekingsdatum '
                 f'{b.eind:%d-%m-%Y}<br>{html.escape(kassa.lezer)} ({door})</div></div></div>')
+        if vaste_lezer:
+            st.info(vaste_lezer, icon=":material/auto_awesome:")
         d1, d2, d3 = st.columns([1.2, 1.2, 1])
-        d1.download_button("Download boeking (CSV)", b"" if b.fout else naar_fmutac(b), b.bestandsnaam, "text/csv",
-                           type="primary", width="stretch", icon=":material/download:", disabled=b.fout)
+        d1.download_button("Download boeking (CSV)", naar_fmutac(b), b.bestandsnaam, "text/csv",
+                           type="primary", width="stretch", icon=":material/download:",
+                           help="Bij een FOUT is de boeking ook te downloaden; pas de genoemde punten dan zelf aan "
+                                "(hieronder in de koppeling, of na het importeren in Asperion)." if b.fout else None)
         d2.download_button("Download koppeling", nieuwe_koppeling.encode("utf-8"),
                            f"omzet_koppeling_{_slug(b.bedrijf)}.json", "application/json", width="stretch",
                            icon=":material/file_download:",
                            help="Koppeltabellen en instellingen; upload hem volgende maand bij stap 2.")
-        if CONTAINER:
+        if OPSLAG is None and CONTAINER:
             d3.caption("Op de server wordt niets bewaard: download de koppeling en upload hem volgende maand weer.")
         elif d3.button("Bewaar koppeling", width="stretch", icon=":material/save:",
-                       help=f"Bewaart koppeltabellen en instellingen voor {b.bedrijf}; volgende maand worden ze "
-                            "automatisch gebruikt."):
-            OMZET_KLANTEN.mkdir(parents=True, exist_ok=True)
-            (OMZET_KLANTEN / f"{_slug(b.bedrijf)}.json").write_text(nieuwe_koppeling + "\n", encoding="utf-8")
-            st.toast(f"Koppeling bewaard voor {b.bedrijf}", icon=":material/check_circle:")
+                       help=f"Bewaart koppeltabellen en instellingen bij {b.bedrijf} in het dossier; volgende maand "
+                            "worden ze automatisch gebruikt."):
+            try:
+                naam = _bewaar_omzet_koppeling(b.bedrijf, nieuwe_koppeling)
+                st.toast(f"Koppeling bewaard bij {naam}", icon=":material/check_circle:")
+            except OpslagFout as e:
+                st.error(str(e), icon=":material/error:")
         if b.fout:
-            st.error("Nog niet te downloaden. " + " · ".join(f"{c['controle']}: {c['detail']}"
-                                                             for c in b.controles if c["status"] == "FOUT"),
-                     icon=":material/error:")
+            fouten = [c for c in b.controles if c["status"] == "FOUT"]
+            st.warning("**Controleer deze boeking voordat je hem gebruikt.** De CSV is te downloaden, maar deze "
+                       "punten kloppen niet en moet je zelf nakijken of met de hand aanpassen:\n"
+                       + "\n".join(f"- **{html.escape(c['controle'])}**: {html.escape(c['detail'])}" for c in fouten)
+                       + ("\n\nZonder aanpassing neemt Asperion deze boeking waarschijnlijk niet (goed) over: vul de "
+                          "ontbrekende rekening of het tarief hieronder in, of pas de regels na het importeren aan."
+                          if b.blokkeert else ""), icon=":material/warning:")
         m = st.columns(4)
         m[0].metric("Omzet incl. btw", euro_nl(b.omzet_bruto))
         m[1].metric("Btw", euro_nl(b.omzet_btw))
@@ -547,10 +609,29 @@ def kantoor_logo() -> str:
 
 
 # --------------------------------------------------------------------------
-# Toegang (alleen als JAARBOEK_WACHTWOORD is gezet, bijv. als secret op Hugging Face)
+# Opslag en toegang
+#   - Met database (DATABASE_URL op de server, lokaal SQLite in data/): inloggen per gebruiker, gegevens per kantoor.
+#   - Streamlit Community Cloud zonder DATABASE_URL: niets bewaard, één wachtwoord (JAARBOEK_WACHTWOORD) zoals vroeger.
 # --------------------------------------------------------------------------
+@st.cache_resource(show_spinner=False)
+def _maak_opslag(url: str) -> Opslag | None:
+    if CONTAINER and not url:
+        return None
+    o = Opslag(url or None)
+    o.zorg_voor_beheerder(laad_kantoor(KANTOOR_PAD)["naam"], os.environ.get("JAARBOEK_BEHEERDER_EMAIL", ""),
+                          os.environ.get("JAARBOEK_BEHEERDER_WACHTWOORD", ""))
+    return o
+
+
+OPSLAG = _maak_opslag(os.environ.get("DATABASE_URL", ""))
+GEBRUIKER = None
+if OPSLAG is not None:
+    GEBRUIKER = dossier_ui.toegang(OPSLAG, laad_kantoor(KANTOOR_PAD)["naam"], CONTAINER, OMZET_KLANTEN, kantoor_logo())
+    if GEBRUIKER is None:
+        st.stop()
+
 WACHTWOORD = os.environ.get("JAARBOEK_WACHTWOORD", "")
-if WACHTWOORD and not st.session_state.get("toegang"):
+if OPSLAG is None and WACHTWOORD and not st.session_state.get("toegang"):
     _, midden, _ = st.columns([1, 1.1, 1])
     with midden:
         st.write("")
@@ -583,29 +664,115 @@ with st.sidebar:
                           label_visibility="collapsed")
             st.caption("Alleen gebruikt in deze sessie; niet opgeslagen.")
         ai = claude(kantoor)
-    onderdeel = st.radio("Onderdeel", [JAARVERSLAG, OMZET], key="onderdeel",
-                         captions=["Uit oud jaarverslag en nieuwe balans", "Kassa-omzet als FMUTAC-CSV"])
+    onderdelen, uitleg = [JAARVERSLAG, OMZET], ["Uit oud jaarverslag en nieuwe balans", "Kassa-omzet als FMUTAC-CSV"]
+    if OPSLAG is not None:
+        onderdelen.append(DOSSIER)
+        uitleg.append("Bedrijven, jaarverslagen en koppelingen")
+    onderdeel = st.radio("Onderdeel", onderdelen, key="onderdeel", captions=uitleg)
     gebruik_plek = st.empty()
     st.caption(f"Claude Opus 5.5 · effort {kantoor['ai_effort']}")
+    if GEBRUIKER is not None:
+        dossier_ui.gebruiker_in_zijbalk(OPSLAG, GEBRUIKER)
     st.html(f'<div class="jb-kantoor"><img alt="PFC" src="{kantoor_logo()}"></div>')
 
 if onderdeel == OMZET:
     pagina_omzet(ai)
     toon_gebruik(ai)
     st.stop()
+if onderdeel == DOSSIER:
+    dossier_ui.pagina_dossier(OPSLAG, GEBRUIKER)
+    st.stop()
 
 
 # --------------------------------------------------------------------------
 # Invoer
 # --------------------------------------------------------------------------
+def _samenvatting(res) -> dict:
+    regels = list(res.uitkomsten.values())
+    telling = res.status_telling
+    return {"bewezen": sum(1 for u in regels if u.status == "OK"), "regels": len(regels), "fout": telling["FOUT"],
+            "let_op": telling["LET OP"], "bedrijf_in_rapport": res.bedrijf, "datum": res.datum}
+
+
+def _bestanden(res) -> dict:
+    koppel = res.pdf.parent / "koppelingen.json"
+    return {"pdf_definitief": res.definitief.read_bytes(), "pdf_concept": res.pdf.read_bytes(),
+            "controlerapport": res.rapport_md.read_text(encoding="utf-8"),
+            "koppelingen": koppel.read_text(encoding="utf-8") if koppel.exists() else "", "samenvatting": _samenvatting(res)}
+
+
+def bewaar_in_dossier(res, gekozen_id: int, bron: str, balans_naam: str, balans_data: bytes) -> None:
+    """Elk gemaakt jaarverslag komt als concept in het dossier, bij het bedrijf uit het rapport."""
+    from jaarboek.doorrol import zelfde_bedrijf
+
+    kid = GEBRUIKER.kantoor_id
+    gekozen = OPSLAG.bedrijf(kid, gekozen_id) if gekozen_id else None
+    gevonden = OPSLAG.vind_bedrijf(kid, res.bedrijf)
+    if gekozen and (zelfde_bedrijf(gekozen["naam"], res.bedrijf) or (gevonden and gevonden["id"] == gekozen["id"])):
+        b = gekozen
+    else:
+        b = gevonden or OPSLAG.maak_bedrijf(kid, res.bedrijf)
+        if gekozen:
+            res.waarschuwingen.append(f"Het jaarverslag is van {res.bedrijf}, niet van {gekozen['naam']}; het is "
+                                      f"bewaard bij {b['naam']}.")
+    vid = OPSLAG.bewaar_jaarverslag(kid, b["id"], res.jaar, bestandsnaam=res.definitief.name, balans_naam=balans_naam,
+                                    balans=balans_data, bron=bron, gebruiker_id=GEBRUIKER.id or None, **_bestanden(res))
+    st.session_state.resultaat_opslag = {"id": vid, "bedrijf": b["naam"], "bedrijf_id": b["id"]}
+    st.session_state.jv_bedrijf_volgende = b["id"]  # volgende run staat dit bedrijf al gekozen
+
+
+def werk_dossier_bij(res) -> None:
+    """Na 'Aanpassen met Claude': de bewaarde versie bijwerken; is die al definitief, dan een nieuwe versie."""
+    bewaard = st.session_state.get("resultaat_opslag")
+    if OPSLAG is None or not bewaard:
+        return
+    kid, bestanden = GEBRUIKER.kantoor_id, _bestanden(res)
+    try:
+        OPSLAG.werk_jaarverslag_bij(kid, bewaard["id"], **bestanden)
+    except OpslagFout:
+        oud = OPSLAG.jaarverslag(kid, bewaard["id"]) or {}
+        bewaard["id"] = OPSLAG.bewaar_jaarverslag(
+            kid, bewaard["bedrijf_id"], res.jaar, bestandsnaam=res.definitief.name, balans_naam=oud.get("balans_naam") or "",
+            balans=oud.get("balans"), bron=oud.get("bron") or "", gebruiker_id=GEBRUIKER.id or None, **bestanden)
+
+
 st.html('<p class="jb-kop">Nieuw jaarverslag</p>'
-        '<p class="jb-intro">Upload het jaarverslag van vorig jaar en de nieuwe balans. Het aantal jaarkolommen blijft '
-        'gelijk: het nieuwe jaar komt vooraan, het oudste jaar valt weg.</p>')
+        '<p class="jb-intro">' + ("Kies het bedrijf: het bewaarde jaarverslag is het sjabloon. Upload de nieuwe balans. "
+                                  if OPSLAG is not None else "Upload het jaarverslag van vorig jaar en de nieuwe balans. ")
+        + 'Het aantal jaarkolommen blijft gelijk: het nieuwe jaar komt vooraan, het oudste jaar valt weg.</p>')
+
+gekozen_id, sjabloon = 0, None
+if OPSLAG is not None:
+    _alle = {b["id"]: b for b in OPSLAG.bedrijven(GEBRUIKER.kantoor_id)}
+    if "jv_bedrijf_volgende" in st.session_state:      # na bewaren (de keuzelijst bestond toen al)
+        st.session_state.jv_bedrijf = st.session_state.pop("jv_bedrijf_volgende")
+    if st.session_state.get("jv_bedrijf") not in (0, *_alle):
+        st.session_state.jv_bedrijf = 0                 # bedrijf intussen verwijderd
+    b1, b2 = st.columns([3, 1.4], gap="medium")
+    gekozen_id = b1.selectbox(
+        "Bedrijf", [0, *_alle], key="jv_bedrijf",
+        format_func=lambda i: "Nieuw bedrijf (naam uit het jaarverslag)" if not i else
+        _alle[i]["naam"] + (f" · laatste jaarverslag {_alle[i]['laatste_jaar']}" if _alle[i]["laatste_jaar"] else ""))
+    _jaren = sorted({v["boekjaar"] for v in OPSLAG.jaarverslagen(GEBRUIKER.kantoor_id, gekozen_id)}, reverse=True) \
+        if gekozen_id else []
+    if _jaren:
+        vanaf = b2.selectbox("Doorrollen vanaf", _jaren, key=f"jv_vanaf_{gekozen_id}",
+                             help="Het bewaarde jaarverslag van dit jaar is het sjabloon (het definitieve, anders de "
+                                  "laatste versie).")
+        sjabloon = OPSLAG.sjabloon_voor(GEBRUIKER.kantoor_id, gekozen_id, vanaf + 1)
 
 k1, k2, k3 = st.columns([3, 3, 1.4], gap="medium")
 with k1:
     st.html('<div class="jb-stap"><span class="jb-nr">1</span>Jaarverslag vorig jaar <small>PDF</small></div>')
-    oud = st.file_uploader("Jaarverslag vorig jaar", type=["pdf"], key="oud", label_visibility="collapsed")
+    oud = None
+    if sjabloon is not None:
+        st.html(f'<div class="jb-tekst"><b>{html.escape(sjabloon["bestandsnaam"])}</b><br>uit het dossier · '
+                f'{sjabloon["status"]} · {sjabloon["boekjaar"]}</div>')
+        if not st.toggle("Ander jaarverslag uploaden", key="jv_ander"):
+            oud = dossier_ui.Bestand(sjabloon["bestandsnaam"], sjabloon["pdf_definitief"])
+    if oud is None:
+        _up = st.file_uploader("Jaarverslag vorig jaar", type=["pdf"], key="oud", label_visibility="collapsed")
+        oud = dossier_ui.Bestand(_up.name, _up.getvalue()) if _up is not None else None
 with k2:
     st.html('<div class="jb-stap"><span class="jb-nr">2</span>Nieuwe balans <small>PDF of Excel uit Asperion</small></div>')
     balans = st.file_uploader("Nieuwe balans", type=["pdf", "xlsx"], key="balans", label_visibility="collapsed")
@@ -621,6 +788,7 @@ instructies = st.text_area(
 klaar = oud is not None and balans is not None and ai is not None
 if st.button("Maak jaarverslag", type="primary", disabled=not klaar, icon=":material/auto_awesome:"):
     st.session_state.pop("resultaat", None)
+    st.session_state.pop("resultaat_opslag", None)
     map = werkmap()
     oud_pad, balans_pad = bewaar_upload(oud, map), bewaar_upload(balans, map)
     with st.status("Bezig…", expanded=True) as status:
@@ -636,6 +804,14 @@ if st.button("Maak jaarverslag", type="primary", disabled=not klaar, icon=":mate
         except (DoorrolFout, InvoerFout, RenderFout, AIFout) as e:
             status.update(label="Dat lukte niet", state="error", expanded=False)
             st.error(str(e), icon=":material/error:")
+    if OPSLAG is not None and st.session_state.get("resultaat"):
+        try:
+            bewaar_in_dossier(st.session_state.resultaat, gekozen_id,
+                              "dossier" if sjabloon is not None and oud.data == sjabloon["pdf_definitief"]
+                              else f"upload: {oud.name}",
+                              balans.name, balans.getvalue())
+        except OpslagFout as e:
+            st.error(f"Bewaren in het dossier lukte niet: {e}", icon=":material/error:")
 if not klaar:
     ontbreekt = [t for t, ok in (("het oude jaarverslag", oud), ("de nieuwe balans", balans), ("een API-sleutel", ai))
                  if not ok]
@@ -663,6 +839,8 @@ if res:
                        width="stretch", icon=":material/description:")
     for w in res.waarschuwingen:
         st.warning(w, icon=":material/warning:")
+    if OPSLAG is not None and st.session_state.get("resultaat_opslag"):
+        dossier_ui.dossier_regel(OPSLAG, GEBRUIKER, st.session_state.resultaat_opslag)
 
     if res.kerncijfers:
         m = st.columns(4)
@@ -688,7 +866,9 @@ if res:
                 try:
                     gesprek = [{"vraag": a["vraag"], "antwoord": a["antwoord"]} for a in res.aanpassingen]
                     item = pas_aan(res, vraag, ai, gesprek)
-                except (DoorrolFout, RenderFout, AIFout) as e:
+                    if item["paginas"]:
+                        werk_dossier_bij(res)
+                except (DoorrolFout, RenderFout, AIFout, OpslagFout) as e:
                     st.error(str(e), icon=":material/error:")
                 else:
                     if item["paginas"]:

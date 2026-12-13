@@ -3,6 +3,7 @@ klanten/
 proefruns/
 tests/data/
 tests/golden/
+data/
 *.pdf
 *.xlsx
 assets/*.png

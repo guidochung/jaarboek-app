@@ -1,0 +1,28 @@
+# Render Blueprint: app + Postgres in Frankfurt (EU). In het Render-dashboard: New > Blueprint > deze repo.
+# Render vraagt bij het aanmaken om de waarden met 'sync: false' (de eerste beheerder).
+services:
+  - type: web
+    name: jaarboek
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    region: frankfurt                # kan later niet meer worden gewijzigd
+    plan: 1c-2g                      # Chromium + PDF's hebben ~1-2 GB geheugen nodig; 512 MB is te weinig
+    healthCheckPath: /_stcore/health
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: jaarboek-db
+          property: connectionString
+      - key: JAARBOEK_BEHEERDER_EMAIL       # eerste beheerder; alleen gebruikt zolang er nog geen gebruikers zijn
+        sync: false
+      - key: JAARBOEK_BEHEERDER_WACHTWOORD  # minstens 10 tekens; na de eerste inlog zelf wijzigen in Dossier
+        sync: false
+
+databases:
+  - name: jaarboek-db
+    databaseName: jaarboek
+    user: jaarboek
+    region: frankfurt
+    plan: 0.1c-256mb                 # genoeg voor honderden bedrijven; later op te schalen
+    postgresMajorVersion: "17"
+    ipAllowList: []                  # alleen bereikbaar voor de app (intern netwerk van Render)

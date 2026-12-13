@@ -1,28 +1,29 @@
-# Jaarboek in Docker (voor betaalde hosting later; de demo draait op Streamlit Community Cloud)
-FROM python:3.12-slim
+# Jaarboek in Docker, voor Render (render.yaml) of een andere host met een Postgres-database (DATABASE_URL).
+# Zelfde basis als Streamlit Community Cloud en de CI: Debian 13 (trixie) + Python 3.14.
+FROM python:3.14-slim-trixie
 
 # Chromium maakt de PDF's; Liberation Sans heeft dezelfde letterbreedtes als Helvetica/Arial,
 # zodat de opmaak gelijk blijft aan het origineel.
+COPY packages.txt /tmp/packages.txt
 RUN apt-get update \
- && apt-get install -y --no-install-recommends chromium fonts-liberation fontconfig \
- && rm -rf /var/lib/apt/lists/*
+ && xargs -a /tmp/packages.txt apt-get install -y --no-install-recommends \
+ && rm -rf /var/lib/apt/lists/* /tmp/packages.txt
 
-# Hugging Face draait containers als gebruiker 1000
 RUN useradd -m -u 1000 user
 USER user
 ENV HOME=/home/user \
     PATH=/home/user/.local/bin:$PATH \
     PYTHONUNBUFFERED=1 \
     JAARBOEK_CONTAINER=1 \
-    JAARBOEK_CHROME=/usr/bin/chromium
+    JAARBOEK_CHROME=/usr/bin/chromium \
+    PORT=10000
 WORKDIR /home/user/app
 
 COPY --chown=user requirements.txt .
-RUN pip install --no-cache-dir --user -r requirements.txt
+RUN pip install --no-cache-dir --user --only-binary=:all: -r requirements.txt
 
 COPY --chown=user . .
 
-EXPOSE 7860
-# XSRF uit: Hugging Face toont de app in een iframe, anders weigert Streamlit uploads (403).
-CMD ["streamlit", "run", "app.py", "--server.port=7860", "--server.address=0.0.0.0", \
-     "--server.enableXsrfProtection=false", "--server.enableCORS=false", "--server.headless=true"]
+# Render geeft de poort door in $PORT (standaard 10000).
+EXPOSE 10000
+CMD ["sh", "-c", "exec streamlit run app.py --server.port=${PORT} --server.address=0.0.0.0 --server.headless=true --server.maxUploadSize=50"]

@@ -9,10 +9,11 @@ def _omgeving(monkeypatch, tmp_path, klanten_root=None):
     kantoor = tmp_path / "kantoor.json"
     shutil.copy(BASIS / "kantoor.json", kantoor)
     monkeypatch.setenv("JAARBOEK_KANTOOR", str(kantoor))
-    if klanten_root:
-        monkeypatch.setenv("JAARBOEK_KLANTEN", str(klanten_root))
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     monkeypatch.delenv("JAARBOEK_NEP_AI", raising=False)
+    monkeypatch.delenv("JAARBOEK_WACHTWOORD", raising=False)
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'jaarboek.db'}")   # nooit de echte data/jaarboek.db
+    monkeypatch.setenv("JAARBOEK_KLANTEN", str(klanten_root or tmp_path / "geen_klanten"))
 
 
 def test_eenvoudige_app(tmp_path, monkeypatch):
@@ -29,7 +30,7 @@ def test_omzet_onderdeel_via_zijbalk(tmp_path, monkeypatch):
     _omgeving(monkeypatch, tmp_path)
     at = AppTest.from_file(str(BASIS / "app.py"), default_timeout=60).run()
     keuze = at.radio(key="onderdeel")
-    assert keuze.options == ["Jaarverslag", "Omzet naar Asperion"] and keuze.value == "Jaarverslag"
+    assert keuze.options == ["Jaarverslag", "Omzet naar Asperion", "Dossier"] and keuze.value == "Jaarverslag"
     keuze.set_value("Omzet naar Asperion").run()
     assert not at.exception
     assert not [b for b in at.button if b.label == "Maak jaarverslag"]
@@ -49,8 +50,10 @@ def test_uitgebreide_app(klanten_root, tmp_path, monkeypatch):
 
 
 def test_wachtwoord_houdt_de_app_dicht(monkeypatch):
-    from streamlit.testing.v1 import AppTest
+    """Streamlit Community Cloud (server zonder DATABASE_URL): niets bewaard, één wachtwoord zoals vroeger."""
     monkeypatch.setenv("JAARBOEK_WACHTWOORD", "geheim")
+    monkeypatch.setenv("JAARBOEK_CONTAINER", "1")
+    monkeypatch.delenv("DATABASE_URL", raising=False)
     at = AppTest.from_file(str(BASIS / "app.py")).run(timeout=60)
     assert [t.label for t in at.text_input] == ["Wachtwoord"] and not at.file_uploader
     at.text_input[0].input("fout")
@@ -59,3 +62,109 @@ def test_wachtwoord_houdt_de_app_dicht(monkeypatch):
     at.text_input[0].input("geheim")
     at.button[0].click().run(timeout=60)
     assert "Extra instructies (optioneel)" in [t.label for t in at.text_area]
+    assert at.radio(key="onderdeel").options == ["Jaarverslag", "Omzet naar Asperion"]     # geen dossier
+
+
+# --------------------------------------------------------------------------
+# Met database: inloggen per gebruiker, dossier per kantoor
+# --------------------------------------------------------------------------
+def _db(tmp_path):
+    from sqlalchemy import create_engine
+    from jaarboek.opslag import Opslag
+    return Opslag(engine=create_engine(f"sqlite:///{tmp_path / 'jaarboek.db'}"))
+
+
+def test_lokaal_zonder_gebruikers_geen_inlogscherm_en_koppelingen_overgenomen(tmp_path, monkeypatch):
+    _omgeving(monkeypatch, tmp_path)
+    map = tmp_path / "geen_klanten" / "omzet"
+    map.mkdir(parents=True)
+    (map / "cafe_bica.json").write_text('{"versie": 1, "dagboek": "10"}', encoding="utf-8")
+    at = AppTest.from_file(str(BASIS / "app.py"), default_timeout=60).run()
+    assert not at.exception and any(b.label == "Maak jaarverslag" for b in at.button)
+    at.radio(key="onderdeel").set_value("Dossier").run()
+    assert not at.exception
+    assert [t.label for t in at.tabs] == ["Bedrijven", "Mijn account"]         # lokaal: geen gebruikersbeheer
+    overzicht = at.dataframe[0].value
+    assert list(overzicht["Bedrijf"]) == ["Cafe Bica"] and overzicht["Omzetkoppeling"][0]
+
+
+def test_server_zonder_gebruikers_blijft_dicht(tmp_path, monkeypatch):
+    _omgeving(monkeypatch, tmp_path)
+    monkeypatch.setenv("JAARBOEK_CONTAINER", "1")
+    for k in ("JAARBOEK_BEHEERDER_EMAIL", "JAARBOEK_BEHEERDER_WACHTWOORD"):
+        monkeypatch.delenv(k, raising=False)
+    at = AppTest.from_file(str(BASIS / "app.py"), default_timeout=60).run()
+    assert not at.exception and at.error and "JAARBOEK_BEHEERDER_EMAIL" in at.error[0].value
+    assert not at.file_uploader and not at.button
+
+
+def test_server_maakt_eerste_beheerder_en_inloggen(tmp_path, monkeypatch):
+    _omgeving(monkeypatch, tmp_path)
+    monkeypatch.setenv("JAARBOEK_CONTAINER", "1")
+    monkeypatch.setenv("JAARBOEK_BEHEERDER_EMAIL", "baas@pfc.nl")
+    monkeypatch.setenv("JAARBOEK_BEHEERDER_WACHTWOORD", "start-wachtwoord")
+    at = AppTest.from_file(str(BASIS / "app.py"), default_timeout=60).run()
+    assert not at.exception and not at.file_uploader                            # inlogscherm
+    assert [t.label for t in at.text_input] == ["E-mailadres", "Wachtwoord"]
+    at.text_input[0].input("baas@pfc.nl")
+    at.text_input[1].input("verkeerd-wachtwoord")
+    at.button[0].click().run()
+    assert at.error and not at.file_uploader
+    at.text_input[1].input("start-wachtwoord")
+    at.button[0].click().run()
+    assert not at.exception and any(b.label == "Maak jaarverslag" for b in at.button)
+    at.radio(key="onderdeel").set_value("Dossier").run()
+    assert not at.exception
+    assert [t.label for t in at.tabs] == ["Bedrijven", "Mijn account", "Gebruikers"]
+    assert any("Uitloggen" == b.label for b in at.button)
+
+
+def test_jaarverslag_gebruikt_het_bewaarde_verslag_als_sjabloon(tmp_path, monkeypatch):
+    _omgeving(monkeypatch, tmp_path)
+    db = _db(tmp_path)
+    kid = db.lokale_gebruiker("PFC Administraties B.V.").kantoor_id
+    bed = db.maak_bedrijf(kid, "MISTO Interiors")["id"]
+    db.bewaar_jaarverslag(kid, bed, 2024, bestandsnaam="MISTO Interiors Jaarrekening 2024.pdf", pdf_definitief=b"%PDF-1")
+    vid = db.bewaar_jaarverslag(kid, bed, 2025, bestandsnaam="MISTO Interiors Jaarrekening 2025.pdf",
+                                pdf_definitief=b"%PDF-2", samenvatting={"bewezen": 107, "regels": 110})
+    at = AppTest.from_file(str(BASIS / "app.py"), default_timeout=60).run()
+    at.selectbox(key="jv_bedrijf").set_value(bed).run()
+    assert not at.exception
+    assert at.selectbox(key=f"jv_vanaf_{bed}").options == ["2025", "2024"]
+    assert any("Jaarrekening 2025.pdf" in h.proto.body for h in at.get("html"))
+    assert len(at.file_uploader) == 1                                            # alleen de balans
+    at.toggle(key="jv_ander").set_value(True).run()
+    assert len(at.file_uploader) == 2
+
+    # Dossier: versie zichtbaar, definitief maken
+    at.radio(key="onderdeel").set_value("Dossier").run()
+    assert not at.exception
+    assert any(b.label == "Maak definitief" for b in at.button)
+    next(b for b in at.button if b.key == f"def_{vid}").click().run()
+    assert db.jaarverslag(kid, vid)["status"] == "definitief"
+
+
+def test_inloggen_op_postgres(tmp_path, monkeypatch):
+    """Alleen met JAARBOEK_TEST_DATABASE_URL (CI): de app zoals op Render, met een echte Postgres-database."""
+    import os
+    import pytest
+    url = os.environ.get("JAARBOEK_TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("geen Postgres")
+    from sqlalchemy import create_engine
+    from jaarboek.opslag import database_url, meta
+    engine = create_engine(database_url(url))
+    meta.drop_all(engine)
+    engine.dispose()
+    _omgeving(monkeypatch, tmp_path)
+    monkeypatch.setenv("DATABASE_URL", url)
+    monkeypatch.setenv("JAARBOEK_CONTAINER", "1")
+    monkeypatch.setenv("JAARBOEK_BEHEERDER_EMAIL", "baas@pfc.nl")
+    monkeypatch.setenv("JAARBOEK_BEHEERDER_WACHTWOORD", "start-wachtwoord")
+    at = AppTest.from_file(str(BASIS / "app.py"), default_timeout=60).run()
+    at.text_input[0].input("baas@pfc.nl")
+    at.text_input[1].input("start-wachtwoord")
+    at.button[0].click().run()
+    assert not at.exception and any(b.label == "Maak jaarverslag" for b in at.button)
+    at.radio(key="onderdeel").set_value("Dossier").run()
+    assert not at.exception and [t.label for t in at.tabs] == ["Bedrijven", "Mijn account", "Gebruikers"]

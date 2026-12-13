@@ -86,7 +86,7 @@ Kassa-omzet van één maand → één kasboekboeking als FMUTAC-CSV voor Asperio
   - Omzetlijst (PDF)
   - Boekhouding overzicht (PDF)
 
-  Een onbekend formaat kan Claude lezen (`jaarboek/kassa_claude.py`, knop **Lees met Claude**, ca. $0,05 – $0,10). Daarna moet elk overgenomen bedrag letterlijk in het rapport staan; anders FOUT.
+  Een onbekend formaat leest Claude automatisch (`jaarboek/kassa_claude.py`, ca. $0,05 – $0,30). Elk overgenomen bedrag moet in het rapport staan: letterlijk, als basisbedrag + btw, of als som van losse bedragen die Claude opgeeft en die de code natelt (bijv. 31 dagen uit een dagrapport). Geeft de controle een FOUT (of wijken de betalingen ver af van omzet + fooi), dan leest Claude het rapport opnieuw met de meldingen erbij (max. 3 lezingen; het rapport komt dan uit de prompt-cache). Geeft de vaste lezer van een bekend formaat een FOUT, dan leest Claude mee en wordt de lezing gebruikt die klopt.
   Ook foto's (JPG/JPEG/PNG) leest Claude; ze worden rechtgezet en verkleind. Bij een foto zijn de bedragen niet automatisch na te lezen (LET OP); de sommen per btw-tarief en de betalingen blijven harde controles.
 - **Tussenformaat** (`Kassaomzet` in `jaarboek/omzet.py`): omzet per categorie (of per btw-tarief), betalingen per betaalwijze, fooi, overige inkomsten en het btw-overzicht van de kassa. Boeking, controles en CSV zijn voor elk kassasysteem gelijk.
 - **Claude kiest wat nog open is** (`jaarboek/omzet_claude.py`): een categorie zonder rekening of btw-tarief, een betaalwijze zonder tegenrekening, of welke betaalposten meetellen (bijv. e-commerce of ingecheckte reserveringen). Claude volgt `omzet_kantoorregels.txt` en de koppelingen van andere klanten. De code controleert; sluit de boeking niet, dan krijgt Claude de melding terug (max. 3 pogingen). De keuzes staan als LET OP met een reden en worden met de koppeling bewaard. Een bekende klant met een complete koppeling kost niets.
@@ -94,9 +94,45 @@ Kassa-omzet van één maand → één kasboekboeking als FMUTAC-CSV voor Asperio
   - **uitgebreid**: elke betaalwijze apart (Bar Bellini)
   - **compact**: tegenkant per tegenrekening, overal dezelfde omschrijving
 
-  Lokaal bewaard in `klanten/omzet/<klant>.json`; op de server download en upload je hem.
+  Bewaard in het dossier (database, per bedrijf); zonder database (Streamlit Cloud) download en upload je hem.
 - **Btw**: per regel bedrag incl. btw × tarief / (100 + tarief), zoals het kantoor en Asperion rekenen. Wijkt de btw van de kassa meer dan € 0,05 af, dan staat dat als LET OP in de controles.
-- **Controles** (FOUT blokkeert de download): omzet per tarief tegen het btw-overzicht van de kassa, elke regel een rekening, btw-codes, sluit op nul. Op LET OP staan het verschil (betalingen − omzet − fooi − overige) en posten die niet geboekt worden.
+- **Klantnaam**: schrijft het rapport de naam iets anders ('Kazoku Sushi B.V.' tegen de bewaarde 'kazoku'), dan wordt toch de bewaarde koppeling gebruikt.
+- **Controles**: de boeking is altijd te downloaden. Bij een FOUT staat bovenaan een waarschuwing met de punten die de gebruiker zelf moet nakijken of met de hand aanpassen; ontbreekt er een rekening of btw-code, dan staat erbij dat Asperion de boeking zo waarschijnlijk niet (goed) overneemt. Gecontroleerd worden: omzet per tarief tegen het btw-overzicht van de kassa, elke regel een rekening, btw-codes, sluit op nul. Op LET OP staan het verschil (betalingen − omzet − fooi − overige) en posten die niet geboekt worden.
+
+## Dossier, inloggen en hosting (Render)
+
+**Opslag** (`jaarboek/opslag.py`, scherm `dossier_ui.py`): per kantoor de bedrijven, hun jaarverslagen (alle versies, met
+PDF met en zonder watermerk, controlerapport, koppelingen en de gebruikte balans) en de omzetkoppeling.
+- Op de server: Postgres via `DATABASE_URL`. Lokaal: SQLite in `data/jaarboek.db` (niet in git). Bij de eerste lokale
+  start worden de koppelingen uit `klanten/omzet/` overgenomen.
+- **Jaarverslag**: kies het bedrijf; het bewaarde verslag van het gekozen jaar is het sjabloon (het definitieve, anders
+  de laatste versie). Elk gemaakt verslag komt als **concept** in het dossier, bij het bedrijf uit het rapport;
+  'Aanpassen met Claude' werkt die versie bij. Met **Maak definitief** wordt het volgend jaar het sjabloon (één
+  definitief verslag per bedrijf en jaar; een definitief verslag wordt niet meer gewijzigd of verwijderd).
+- **Omzet naar Asperion**: 'Bewaar koppeling' zet hem in het dossier; volgende maand wordt hij automatisch gebruikt.
+- **Inloggen** met e-mailadres en wachtwoord (scrypt-hash). Elk kantoor ziet alleen zijn eigen bedrijven. Beheerders
+  voegen gebruikers toe, stellen wachtwoorden in en schakelen gebruikers uit (Dossier > Gebruikers). Na 8 mislukte
+  pogingen is een e-mailadres 15 minuten geblokkeerd. Lokaal zonder gebruikers is er geen inlogscherm.
+- Zonder `DATABASE_URL` op een server (Streamlit Community Cloud) werkt de app zoals vroeger: niets bewaard, één
+  wachtwoord (`JAARBOEK_WACHTWOORD`).
+
+**Render** (`render.yaml` + `Dockerfile`, regio Frankfurt):
+1. Render-account, GitHub koppelen; in het dashboard **New > Blueprint** en kies de repo.
+2. Vul bij het aanmaken `JAARBOEK_BEHEERDER_EMAIL` en `JAARBOEK_BEHEERDER_WACHTWOORD` (minstens 10 tekens) in. Bij de
+   eerste start wordt daarmee het kantoor (naam uit `kantoor.json`) en de eerste beheerder aangemaakt.
+3. Log in en wijzig het wachtwoord (Dossier > Mijn account). Daarna doen die twee variabelen niets meer.
+4. Elke push naar de gekoppelde branch rolt automatisch uit. Eigen domein: Settings > Custom Domains.
+
+Pakketten: app `1c-2g` (2 GB, nodig voor Chromium), database `0.1c-256mb` met dagelijkse backups. Beheer op de
+opdrachtregel (lokaal of in de Shell van Render):
+
+```bash
+python beheer.py overzicht
+python beheer.py gebruiker naam@kantoor.nl "Naam" --beheerder
+python beheer.py wachtwoord naam@kantoor.nl
+```
+
+De CI-job `render` bouwt het image, draait de opslag- en inlogtests tegen Postgres en start de app zoals op Render.
 
 ## Kosten (Claude Opus 5.5: $4 / $20 per miljoen input-/output-tokens)
 
@@ -142,7 +178,7 @@ De 36 tests dekken o.a. het doorrollen van een BV-rapport met 5-jarige meerjaren
 |---|---|
 | `app.py` | Eén venster: oud jaarverslag + nieuwe balans → nieuw jaarverslag |
 | `app_uitgebreid.py` | Uitgebreide app met klantbeheer en koppelingen |
-| `jaarboek/` | Code: `eenvoudig` (de ene stap), `inlezen`, `berekenen`, `signalen`, `ai`, `onboarding`, `pipeline`, `render`, `rapport`, `dossier`; omzet: `omzet`, `kassalezers`, `kassa_claude` |
+| `jaarboek/` | Code: `eenvoudig` (de ene stap), `inlezen`, `berekenen`, `signalen`, `ai`, `onboarding`, `pipeline`, `render`, `rapport`, `dossier`; omzet: `omzet`, `kassalezers`, `kassa_claude`, `omzet_claude` |
 | `omzet_koppeling.json` | Standaardkoppeling kassa-omzet (categorieën, tegenrekeningen, btw-codes) |
 | `templates/jaarrekening.html.j2` | Opmaak en standaardteksten van het kantoor |
 | `kantoor.json` | Kantoorgegevens, drempels voor signalen en de AI-effort |

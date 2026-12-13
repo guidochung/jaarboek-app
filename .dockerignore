@@ -1,7 +1,9 @@
+# Nooit klantgegevens of lokale databases in het image
 .git
 .github
 klanten
 proefruns
+data
 tests
 deploy/README.md
 *.md
@@ -10,6 +12,7 @@ deploy/README.md
 assets/*.png
 __pycache__
 .pytest_cache
+.venv
 .DS_Store
 app_uitgebreid.py
 build_jaarrekening.py
