@@ -251,3 +251,18 @@ def test_booq_zonder_tarief_blokkeert_en_wordt_bewaard():
             "restpost": False} in nieuw["categorieen"]
     assert naar_fmutac(_boeking(k, koppeling_uit_json(json.dumps(nieuw)))) == \
         (DATA / "bica_omzet_2026-10_verwacht.csv").read_bytes()
+
+
+def test_zelfde_klant_met_een_andere_schrijfwijze():
+    from jaarboek.omzet import zoek_klant
+    klanten = ["bar_bellini", "black_pepper_grill_restaurant", "kazoku", "ninja_sushi_almere", "cafe_bica"]
+    assert zoek_klant("Kazoku Sushi B.V.", klanten) == "kazoku"
+    assert zoek_klant("Black Pepper", klanten) == "black_pepper_grill_restaurant"
+    assert zoek_klant("Café Bica", klanten) == "cafe_bica"
+    assert zoek_klant("Sushi Palace", klanten) is None and zoek_klant("Ferry", klanten) is None
+
+
+def test_welke_fout_de_download_blokkeert():
+    from jaarboek.omzet import zachte_fout
+    assert zachte_fout("Bedragen staan in het rapport") and zachte_fout("Omzet 21% gelijk aan btw-overzicht")
+    assert not zachte_fout("Elke omzetcategorie heeft een grootboekrekening") and not zachte_fout("Boeking sluit op nul")

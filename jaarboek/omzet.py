@@ -417,9 +417,54 @@ class Boeking:
         return any(c["status"] == "FOUT" for c in self.controles)
 
     @property
+    def blokkeert(self) -> bool:
+        """FOUT waarmee het CSV-bestand niet te gebruiken is (geen rekening, geen btw-code, sluit niet …). Bij de
+        andere FOUT-controles (het rapport zelf klopt niet helemaal) kan de gebruiker na controle toch downloaden."""
+        return any(c["status"] == "FOUT" and not zachte_fout(c["controle"]) for c in self.controles)
+
+    @property
     def bestandsnaam(self) -> str:
         naam = re.sub(r"[^A-Za-z0-9]+", "_", _ascii(self.bedrijf)).strip("_") or "Omzet"
         return f"{naam}_Omzet_{self.periode}_Kasboek.csv"
+
+
+# FOUT-controles over het rapport zelf: de boeking is wel te importeren, maar moet eerst nagekeken worden
+ZACHTE_FOUTEN = {"Bedragen staan in het rapport", "Rapporten horen bij elkaar", "Btw-overzicht telt op"}
+
+
+def zachte_fout(naam: str) -> bool:
+    return naam in ZACHTE_FOUTEN or bool(re.fullmatch(r"Omzet -?\d+% gelijk aan .+", naam))
+
+
+_GENERIEK = {"bv", "b", "v", "vof", "holding", "restaurant", "cafe", "bar", "de", "het", "the", "en", "and", "horeca",
+             "grill", "bistro", "eetcafe", "brasserie", "amsterdam", "rotterdam", "utrecht", "den", "haag"}
+
+
+def _naamwoorden(naam: str) -> set[str]:
+    s = unicodedata.normalize("NFKD", str(naam)).encode("ascii", "ignore").decode().lower()
+    return {w for w in re.findall(r"[a-z0-9]+", s) if len(w) >= 3 and w not in _GENERIEK}
+
+
+def zoek_klant(naam: str, klanten: list[str]) -> str | None:
+    """Welke bewaarde klant is dit? Het rapport (of Claude) schrijft de naam niet altijd hetzelfde: 'Kazoku' en
+    'Kazoku Sushi B.V.', 'Black Pepper' en 'Black Pepper Grill Restaurant'. Alleen bij één duidelijke kandidaat."""
+    from difflib import SequenceMatcher
+
+    w = _naamwoorden(naam)
+    if not w:
+        return None
+    treffers = []
+    for k in klanten:
+        kw = _naamwoorden(k.replace("_", " "))
+        if not kw:
+            continue
+        gelijk = SequenceMatcher(None, " ".join(sorted(w)), " ".join(sorted(kw))).ratio()
+        if w <= kw or kw <= w or gelijk >= 0.85:
+            treffers.append((len(w & kw), gelijk, k))
+    treffers.sort(reverse=True)
+    if not treffers or (len(treffers) > 1 and treffers[0][:2] == treffers[1][:2]):
+        return None
+    return treffers[0][2]
 
 
 def _ascii(s: str) -> str:
@@ -533,7 +578,7 @@ def maak_boeking(kassa: Kassaomzet, regels: list[Koppelregel], koppeling: dict,
     if not kassa.totalen:
         controle(controles, "LET OP", "Omzet per btw-tarief", "het rapport heeft geen btw-overzicht om de omzetregels "
                  "tegen te controleren")
-    for t in sorted({r.tarief for r in regels} | set(kassa.totalen), key=_tarief_volgorde):
+    for t in sorted({r.tarief for r in regels if r.tarief is not None} | set(kassa.totalen), key=_tarief_volgorde):
         incl = sum((r.bruto for r in regels if r.tarief == t), NUL)
         btw = sum((r.btw for r in regels if r.tarief == t), NUL)
         r_incl, r_btw = (euro_centen(x) for x in kassa.totalen.get(t, (NUL, NUL)))

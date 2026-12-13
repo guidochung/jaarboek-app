@@ -43,7 +43,10 @@ def _boeking(kassa, slug):
 def test_claude_leest_ninja_zoals_het_kantoor_boekt():
     nep = NepClaude(kassa=_opname("ninja"))
     kassa = lees_met_claude([(NINJA.name, NINJA.read_bytes())], ClaudeAI(client=nep))
-    vraag = nep.verzoeken[0]["messages"][0]["content"]
+    blokken = nep.verzoeken[0]["messages"][0]["content"]
+    assert blokken[-1]["cache_control"] == {"type": "ephemeral"}       # herkansingen lezen het rapport uit de cache
+    vraag = "\n".join(b["text"] for b in blokken)
+    assert len(nep.verzoeken) == 1                                       # alles klopt: geen herkansing
     assert "=== BESTAND: ninja_boekhouding_2026-01.pdf ===" in vraag and re.search(r"Boekhouding\s+overzicht", vraag)
     assert kassa.door_claude and kassa.lezer.startswith("Claude")
     b = _boeking(kassa, "ninja_sushi_almere")
@@ -194,3 +197,58 @@ def test_gedraaide_telefoonfoto_wordt_rechtgezet():
     assert is_foto(buf.getvalue()) and is_foto(png) and not is_foto(b"%PDF-1.7")
     with pytest.raises(OmzetFout, match="kan deze foto niet openen"):
         foto_blok(b"\xff\xd8\xff kapot", "kapot.jpg")
+
+
+def test_claude_leest_opnieuw_als_een_bedrag_niet_in_het_rapport_staat():
+    goed, fout = _opname("ninja"), _opname("ninja")
+    fout["betalingen"][0]["bedrag"] = 1234.56
+    nep = NepClaude(kassa=lambda tekst: goed if "meldingen_van_de_controle" in tekst else fout)
+    kassa = lees_met_claude([(NINJA.name, NINJA.read_bytes())], ClaudeAI(client=nep))
+    assert len(nep.verzoeken) == 2
+    tweede = nep.verzoeken[1]["messages"][0]["content"][-1]["text"]
+    assert "1.234,56" in tweede and "vorige_lezing" in tweede
+    status = {c["controle"]: (c["status"], c["detail"]) for c in kassa.controles}
+    assert status["Bedragen staan in het rapport"][0] == "OK"
+    assert status["Claude las het rapport opnieuw"][0] == "OK" and "opgelost" in status["Claude las het rapport opnieuw"][1]
+    assert not _boeking(kassa, "ninja_sushi_almere").fout
+
+
+def test_na_drie_lezingen_blijft_de_beste_en_is_toch_te_downloaden():
+    fout = _opname("ninja")
+    fout["betalingen"][0]["bedrag"] = 1234.56
+    nep = NepClaude(kassa=fout)
+    kassa = lees_met_claude([(NINJA.name, NINJA.read_bytes())], ClaudeAI(client=nep))
+    assert len(nep.verzoeken) == 3
+    b = _boeking(kassa, "ninja_sushi_almere")
+    assert b.fout and not b.blokkeert            # het rapport klopt niet: na controle toch te downloaden
+
+
+def test_opgetelde_bedragen_worden_nageteld():
+    tekst = tekst_van_bestanden([(NINJA.name, NINJA.read_bytes())])
+    antwoord = _opname("ninja")
+    bedragen = [D(str(x["bedrag"])) for x in antwoord["betalingen"]] + [D(str(o["btw"])) for o in antwoord["omzet"]]
+    schoon = re.sub(r"\s+", " ", tekst)
+    a, b = next((a, b) for a in bedragen for b in bedragen if a != b and a and b and not staat_in(a + b, schoon))
+    antwoord["betalingen"] = antwoord["betalingen"] + [
+        {"betaalwijze": "Samen", "bedrag": float(a + b), "afgeleid": True, "onderdelen": [float(a), float(b)]}]
+    status = {c["controle"]: (c["status"], c["detail"]) for c in naar_kassaomzet(antwoord, tekst, ["x"]).controles}
+    assert status["Bedragen staan in het rapport"][0] == "OK" and "nagetelde som: 1" in status["Bedragen staan in het rapport"][1]
+    antwoord["betalingen"][-1]["onderdelen"] = [float(a), float(b) + 1]      # klopt niet: FOUT
+    status = {c["controle"]: (c["status"], c["detail"]) for c in naar_kassaomzet(antwoord, tekst, ["x"]).controles}
+    assert status["Bedragen staan in het rapport"][0] == "FOUT" and "som van de 2 onderdelen" in \
+        status["Bedragen staan in het rapport"][1]
+
+
+def test_fooi_en_kandidaten_uit_een_claude_lezing():
+    antwoord = _opname("ninja")
+    antwoord["fooi"] = [{"omschrijving": "Tips", "bedrag": antwoord["betalingen"][0]["bedrag"], "afgeleid": False,
+                         "onderdelen": []}]
+    antwoord["betalingen"].append({"betaalwijze": "E-commerce", "bedrag": antwoord["betalingen"][1]["bedrag"],
+                                   "afgeleid": False, "onderdelen": []})
+    kassa = naar_kassaomzet(antwoord, tekst_van_bestanden([(NINJA.name, NINJA.read_bytes())]), ["x"])
+    assert kassa.fooi == D(str(antwoord["fooi"][0]["bedrag"]))
+    assert not next(b for b in kassa.betalingen if b.naam == "E-commerce").boeken     # pas na een keuze
+
+
+def test_hele_euros_uit_excel():
+    assert staat_in(D("1234.00"), "Total | 1234 | 5") and not staat_in(D("1234.00"), "12345")
