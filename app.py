@@ -215,8 +215,7 @@ def toon_gebruik(ai) -> None:
     if ai:
         t = ai.totaal
         demo = " (schatting)" if NEP_AI else ""
-        gebruik_plek.html(f'<div class="jb-gebruik">Deze sessie{demo}<br><b>{dollar(t["kosten_usd"])}</b> · '
-                          f'{fmt(t["input_tokens"] + t["output_tokens"])} tokens · {t["verzoeken"]} verzoek(en)</div>')
+        gebruik_plek.html(f'<div class="jb-gebruik">Kosten deze sessie{demo}<br><b>{dollar(t["kosten_usd"])}</b></div>')
 
 
 # --------------------------------------------------------------------------
@@ -685,7 +684,6 @@ with st.sidebar:
         uitleg.append("Bedrijven, jaarverslagen en koppelingen")
     onderdeel = st.radio("Onderdeel", onderdelen, key="onderdeel", captions=uitleg)
     gebruik_plek = st.empty()
-    st.caption(f"Claude Opus 5.5 · effort {kantoor['ai_effort']}")
     if GEBRUIKER is not None:
         dossier_ui.gebruiker_in_zijbalk(OPSLAG, GEBRUIKER)
     st.html(f'<div class="jb-kantoor"><img alt="PFC" src="{kantoor_logo()}"></div>')
@@ -752,9 +750,10 @@ def werk_dossier_bij(res) -> None:
 
 
 st.html('<p class="jb-kop">Nieuw jaarverslag</p>'
-        '<p class="jb-intro">' + ("Kies het bedrijf: het bewaarde jaarverslag is het sjabloon. Upload de nieuwe balans. "
-                                  if OPSLAG is not None else "Upload het jaarverslag van vorig jaar en de nieuwe balans. ")
-        + 'Het aantal jaarkolommen blijft gelijk: het nieuwe jaar komt vooraan, het oudste jaar valt weg.</p>')
+        '<p class="jb-intro">' + ("Kies een jaarverslag van voorheen of upload een nieuwe, en upload een recente balans "
+                                  "voor een nieuw jaarverslag." if OPSLAG is not None else
+                                  "Upload het jaarverslag van vorig jaar en de nieuwe balans. Het aantal jaarkolommen "
+                                  "blijft gelijk: het nieuwe jaar komt vooraan, het oudste jaar valt weg.") + '</p>')
 
 gekozen_id, sjabloon = 0, None
 if OPSLAG is not None:
@@ -783,6 +782,10 @@ with k1:
     if sjabloon is not None:
         st.html(f'<div class="jb-tekst"><b>{html.escape(sjabloon["bestandsnaam"])}</b><br>uit het dossier · '
                 f'{sjabloon["status"]} · {sjabloon["boekjaar"]}</div>')
+        st.download_button("Bekijk dit jaarverslag", sjabloon["pdf_definitief"], sjabloon["bestandsnaam"],
+                           "application/pdf", icon=":material/download:", key=f"jv_sjabloon_{sjabloon['id']}",
+                           help="Download het bewaarde jaarverslag dat als sjabloon wordt gebruikt. Alle versies "
+                                "staan bij Dossier.")
         if not st.toggle("Ander jaarverslag uploaden", key="jv_ander"):
             oud = dossier_ui.Bestand(sjabloon["bestandsnaam"], sjabloon["pdf_definitief"])
     if oud is None:
@@ -879,7 +882,9 @@ if res:
         if vraag:
             with st.spinner("Aanpassen en opnieuw controleren…"):
                 try:
-                    gesprek = [{"vraag": a["vraag"], "antwoord": a["antwoord"]} for a in res.aanpassingen]
+                    # Claude ziet de huidige stand van het rapport, en per eerdere vraag wat er is doorgevoerd
+                    gesprek = [{k: a[k] for k in ("vraag", "antwoord", "doorgevoerd", "geweigerd")}
+                               for a in res.aanpassingen]
                     item = pas_aan(res, vraag, ai, gesprek)
                     if item["paginas"]:
                         werk_dossier_bij(res)

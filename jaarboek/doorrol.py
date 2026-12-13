@@ -649,9 +649,9 @@ body { font-family: Helvetica, Arial, sans-serif; -webkit-print-color-adjust: ex
                     if s.x0 < TABEL_X:
                         delen.append(tekst_div(s.tekst, s.x0, regel.top, regel.size, regel.vet, regel.kleur, False))
                 if ki in koppen_per_tabel[t.index]:
-                    for cel, tekst in koppen_per_tabel[t.index][ki].items():
+                    for cel, celtekst in koppen_per_tabel[t.index][ki].items():
                         x1 = t.cellen[cel][1] - _PAD
-                        delen.append(tekst_div(tekst, x1, regel.top, regel.size, regel.vet, regel.kleur, True))
+                        delen.append(tekst_div(celtekst, x1, regel.top, regel.size, regel.vet, regel.kleur, True))
                 else:
                     for s in regel.segmenten:
                         if s.x0 >= TABEL_X:
@@ -662,9 +662,9 @@ body { font-family: Helvetica, Arial, sans-serif; -webkit-print-color-adjust: ex
                 for s in regel.segmenten:
                     if s.x0 < TABEL_X:
                         delen.append(tekst_div(s.tekst, s.x0, regel.top, regel.size, regel.vet, regel.kleur, False))
-                for cel, tekst in cellen_per_tabel[t.index][rij.id].items():
+                for cel, celtekst in cellen_per_tabel[t.index][rij.id].items():
                     x1 = t.cellen[cel][1] - _PAD
-                    delen.append(tekst_div(tekst, x1, regel.top, regel.size, regel.vet, regel.kleur, True))
+                    delen.append(tekst_div(celtekst, x1, regel.top, regel.size, regel.vet, regel.kleur, True))
                 continue
             if f"p{p.nr}l{i}" in tekst:                # aangepast via de chat: hele regel, links uitgelijnd
                 if tekst[f"p{p.nr}l{i}"].strip():

@@ -133,6 +133,7 @@ def test_jaarverslag_gebruikt_het_bewaarde_verslag_als_sjabloon(tmp_path, monkey
     assert at.selectbox(key=f"jv_vanaf_{bed}").options == ["2025", "2024"]
     assert any("Jaarrekening 2025.pdf" in h.proto.body for h in at.get("html"))
     assert len(at.file_uploader) == 1                                            # alleen de balans
+    assert any(b.label == "Bekijk dit jaarverslag" for b in at.get("download_button"))
     at.toggle(key="jv_ander").set_value(True).run()
     assert len(at.file_uploader) == 2
 

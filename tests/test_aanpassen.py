@@ -81,3 +81,25 @@ def test_zonder_claude_duidelijke_melding(gemaakt):
     d, _, _ = gemaakt
     with pytest.raises(DoorrolFout, match="Claude"):
         pas_aan(d, "iets", None)
+
+
+def test_drie_tekstaanpassingen_na_een_tabel_blijven_alle_drie_staan(gemaakt):
+    """Elke chat-aanpassing bouwt voort op de vorige, ook op regels ná een tabel (daar viel een wijziging vroeger
+    weg uit de PDF: een lusvariabele in render_html overschreef de tekstwijzigingen)."""
+    d, ai, nep = gemaakt
+    from jaarboek.doorrol import tekstregels
+    eerste_tabel = min(t.pagina for t in d.rapport.tabellen)
+    kandidaten = [(k, p, t) for k, (p, _, t) in tekstregels(d.rapport, d.datum).items()
+                  if p > eerste_tabel and len(t) > 25 and not any(c.isdigit() for c in t)]
+    gekozen = kandidaten[:3]
+    assert len(gekozen) == 3
+    for n, (k, p, t) in enumerate(gekozen, 1):
+        nep.aanpassing = {"antwoord": "ok", "formules": [], "teksten": [{"regel": k, "tekst": f"Aangepaste regel {n}"}]}
+        item = pas_aan(d, f"aanpassing {n}", ai, [{"vraag": a["vraag"], "antwoord": a["antwoord"]}
+                                                   for a in d.aanpassingen])
+        assert item["doorgevoerd"], item
+    tekst = pdf_tekst(d.definitief)
+    for n, (k, p, t) in enumerate(gekozen, 1):
+        assert f"Aangepaste regel {n}" in tekst[p - 1], (n, p)
+        assert t not in tekst[p - 1]
+    assert set(d.tekstwijzigingen) == {k for k, _, _ in gekozen}
