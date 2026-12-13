@@ -168,3 +168,46 @@ def test_inloggen_op_postgres(tmp_path, monkeypatch):
     assert not at.exception and any(b.label == "Maak jaarverslag" for b in at.button)
     at.radio(key="onderdeel").set_value("Dossier").run()
     assert not at.exception and [t.label for t in at.tabs] == ["Bedrijven", "Mijn account", "Gebruikers"]
+
+
+# --------------------------------------------------------------------------
+# Claude-sleutel van het kantoor (ANTHROPIC_API_KEY op de server)
+# --------------------------------------------------------------------------
+SLEUTEL = "sk-ant-test-geheim-0123456789"
+
+
+def _alle_tekst(at) -> str:
+    delen = [h.proto.body for h in at.get("html")] + [c.value for c in at.caption] + [m.value for m in at.markdown]
+    return "\n".join(delen + [str(t.value) for t in at.text_input])
+
+
+def test_kantoorsleutel_achter_inlog_zonder_hem_te_tonen(tmp_path, monkeypatch):
+    _omgeving(monkeypatch, tmp_path)
+    monkeypatch.setenv("JAARBOEK_CONTAINER", "1")
+    monkeypatch.setenv("JAARBOEK_BEHEERDER_EMAIL", "baas@pfc.nl")
+    monkeypatch.setenv("JAARBOEK_BEHEERDER_WACHTWOORD", "start-wachtwoord")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", SLEUTEL)
+    at = AppTest.from_file(str(BASIS / "app.py"), default_timeout=60).run()
+    assert "Claude verbonden" not in _alle_tekst(at)                             # inlogscherm: nog niets
+    at.text_input[0].input("baas@pfc.nl")
+    at.text_input[1].input("start-wachtwoord")
+    at.button[0].click().run()
+    assert not at.exception
+    tekst = _alle_tekst(at)
+    assert "Claude verbonden" in tekst and "Claude verbonden · eigen sleutel" not in tekst
+    assert SLEUTEL not in tekst and at.text_input(key="api_key").value == ""   # nooit in de browser
+    assert not any("een API-sleutel" in c.value for c in at.caption)            # alleen nog bestanden nodig
+    at.text_input(key="api_key").input("sk-ant-eigen").run()                      # eigen sleutel gaat voor
+    assert "Claude verbonden · eigen sleutel" in _alle_tekst(at)
+
+
+def test_streamlit_cloud_demo_gebruikt_geen_kantoorsleutel(monkeypatch, tmp_path):
+    _omgeving(monkeypatch, tmp_path)
+    monkeypatch.setenv("JAARBOEK_CONTAINER", "1")
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", SLEUTEL)
+    at = AppTest.from_file(str(BASIS / "app.py"), default_timeout=60).run()
+    assert not at.exception
+    tekst = _alle_tekst(at)
+    assert "Claude niet verbonden" in tekst and SLEUTEL not in tekst
+    assert any("een API-sleutel" in c.value for c in at.caption)

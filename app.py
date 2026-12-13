@@ -141,6 +141,17 @@ def bewaar_upload(upload, map: Path) -> Path:
     return pad
 
 
+def kantoor_sleutel() -> str:
+    """Claude-sleutel van het kantoor: ANTHROPIC_API_KEY op de server (Render: Environment).
+
+    Alleen achter een persoonlijke inlog (met database). Op de Streamlit Cloud-demo zonder database (één gedeeld
+    wachtwoord) wordt hij nooit gebruikt. De sleutel blijft op de server: hij komt niet in een veld of in de browser.
+    """
+    if OPSLAG is None and CONTAINER:
+        return ""
+    return os.environ.get("ANTHROPIC_API_KEY", "").strip()
+
+
 def claude(kantoor: dict) -> ClaudeAI | None:
     if NEP_AI:
         if "_ai" not in st.session_state:
@@ -148,7 +159,7 @@ def claude(kantoor: dict) -> ClaudeAI | None:
             from nep_claude import NepClaude
             st.session_state._ai = ClaudeAI(client=NepClaude(), effort=kantoor["ai_effort"])
         return st.session_state._ai
-    sleutel = (st.session_state.get("api_key") or "").strip()
+    sleutel = (st.session_state.get("api_key") or "").strip() or kantoor_sleutel()
     if not sleutel:
         return None
     if st.session_state.get("_ai_sleutel") != sleutel:
@@ -655,14 +666,18 @@ with st.sidebar:
         st.html('<span class="jb-status demo"><span class="jb-stip"></span>Demo · Claude nagebootst</span>')
         ai = claude(kantoor)
     else:
-        verbonden = bool((st.session_state.get("api_key") or os.environ.get("ANTHROPIC_API_KEY", "")).strip())
+        eigen, van_kantoor = (st.session_state.get("api_key") or "").strip(), bool(kantoor_sleutel())
+        verbonden = bool(eigen or van_kantoor)
         st.html(f'<span class="jb-status {"aan" if verbonden else "uit"}"><span class="jb-stip"></span>'
-                f'{"Claude verbonden" if verbonden else "Claude niet verbonden"}</span>')
-        with st.expander("API-sleutel", expanded=not verbonden, icon=":material/key:"):
+                + ("Claude verbonden · eigen sleutel" if eigen and van_kantoor else
+                   "Claude verbonden" if verbonden else "Claude niet verbonden") + '</span>')
+        with st.expander("Eigen API-sleutel" if van_kantoor else "API-sleutel", expanded=not verbonden,
+                         icon=":material/key:"):
             st.text_input("Claude API-sleutel", type="password", key="api_key", placeholder="sk-ant-…",
-                          value="" if CONTAINER else os.environ.get("ANTHROPIC_API_KEY", ""),
                           label_visibility="collapsed")
-            st.caption("Alleen gebruikt in deze sessie; niet opgeslagen.")
+            st.caption("Leeg laten: de sleutel van het kantoor wordt gebruikt. Een eigen sleutel geldt alleen in "
+                       "deze sessie en wordt niet opgeslagen." if van_kantoor else
+                       "Alleen gebruikt in deze sessie; niet opgeslagen.")
         ai = claude(kantoor)
     onderdelen, uitleg = [JAARVERSLAG, OMZET], ["Uit oud jaarverslag en nieuwe balans", "Kassa-omzet als FMUTAC-CSV"]
     if OPSLAG is not None:

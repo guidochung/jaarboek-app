@@ -17,6 +17,8 @@ services:
         sync: false
       - key: JAARBOEK_BEHEERDER_WACHTWOORD  # minstens 10 tekens; na de eerste inlog zelf wijzigen in Dossier
         sync: false
+      - key: ANTHROPIC_API_KEY              # Claude-sleutel van het kantoor; alleen achter de inlog gebruikt
+        sync: false
 
 databases:
   - name: jaarboek-db

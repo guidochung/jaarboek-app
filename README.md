@@ -121,7 +121,11 @@ PDF met en zonder watermerk, controlerapport, koppelingen en de gebruikte balans
 2. Vul bij het aanmaken `JAARBOEK_BEHEERDER_EMAIL` en `JAARBOEK_BEHEERDER_WACHTWOORD` (minstens 10 tekens) in. Bij de
    eerste start wordt daarmee het kantoor (naam uit `kantoor.json`) en de eerste beheerder aangemaakt.
 3. Log in en wijzig het wachtwoord (Dossier > Mijn account). Daarna doen die twee variabelen niets meer.
-4. Elke push naar de gekoppelde branch rolt automatisch uit. Eigen domein: Settings > Custom Domains.
+4. **Claude-sleutel van het kantoor:** zet `ANTHROPIC_API_KEY` bij de web service onder Environment. Ingelogde
+   gebruikers hoeven dan niets in te vullen; de sleutel blijft op de server (nooit in een veld of de browser). Een
+   eigen sleutel in de zijbalk gaat voor, alleen in die sessie. Zonder database (Streamlit Cloud) wordt
+   `ANTHROPIC_API_KEY` nooit gebruikt.
+5. Elke push naar de gekoppelde branch rolt automatisch uit. Eigen domein: Settings > Custom Domains.
 
 Pakketten: app `1c-2g` (2 GB, nodig voor Chromium), database `0.1c-256mb` met dagelijkse backups. Beheer op de
 opdrachtregel (lokaal of in de Shell van Render):
