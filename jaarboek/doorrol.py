@@ -24,7 +24,7 @@ from pathlib import Path
 from .ai import AIFout, ClaudeAI, Gebruik
 from .berekenen import FOUT, LET_OP, OK
 from .inlezen import boekjaar, lees_asperion
-from .rapportlezer import TABEL_X, Rapport, Rij, Tabel, bedrag, is_bedrag, lees_rapport
+from .rapportlezer import TABEL_X, Rapport, Rij, Tabel, bedrag, is_bedrag, is_procent, lees_rapport, procent
 from .render import RenderFout, chrome_pad, chrome_vlaggen
 from .structuur import MAANDEN, datum_nl, fmt
 
@@ -82,6 +82,7 @@ class Doorrol:
     kantoor: dict = field(default_factory=dict)
     tekstwijzigingen: dict[str, str] = field(default_factory=dict)   # regel-id -> nieuwe tekst
     aanpassingen: list[dict] = field(default_factory=list)           # chatlog: vraag, antwoord, wijzigingen
+    nihil_weg: bool = False                                          # nihil-regels weglaten
 
     @property
     def status_telling(self) -> dict:
@@ -361,7 +362,8 @@ def kerncijfers(uitkomsten: dict[str, Uitkomst]) -> dict[str, tuple[str, int, in
     return uit
 
 
-def controles(rap: Rapport, asp: dict, uitkomsten: dict[str, Uitkomst], jaar: int) -> list[dict]:
+def controles(rap: Rapport, asp: dict, uitkomsten: dict[str, Uitkomst], jaar: int,
+              nihil_weg: bool = False) -> list[dict]:
     c: list[dict] = []
 
     def ctrl(status, tekst, detail, kort=None):
@@ -372,6 +374,13 @@ def controles(rap: Rapport, asp: dict, uitkomsten: dict[str, Uitkomst], jaar: in
          kort=("Jaartal klopt niet", f"Jaarverslag {rap.verslagjaar} hoort niet bij balans {jaar}."))
     ctrl(OK, "Oud jaarverslag gelezen",
          f"{len(rap.paginas)} pagina's, {len(rap.tabellen)} tabellen, {len(uitkomsten)} regels met bedragen")
+    if rap.eerste_jaar:
+        nalezen = teksten_eerste_jaar(rap)
+        ctrl(LET_OP if nalezen else OK, "Eerste jaarverslag: kolom vorig jaar toegevoegd",
+             f"{len(rap.tabellen)} tabellen kregen een kolom {rap.verslagjaar}"
+             + (f"; teksten over oprichting/eerste boekjaar nalezen: {'; '.join(nalezen)}" if nalezen else ""),
+             kort=("Teksten eerste boekjaar nalezen",
+                   f"Kolom {rap.verslagjaar} toegevoegd; teksten over oprichting en eerste boekjaar controleren."))
     n = {s: [u for u in uitkomsten.values() if u.status == s] for s in (OK, LET_OP, FOUT)}
     n_code = sum(1 for u in uitkomsten.values() if u.bron == "code")
     ctrl(FOUT if n[FOUT] else OK, f"Elke regel gekoppeld en bewezen op {rap.verslagjaar}",
@@ -451,18 +460,34 @@ def controles(rap: Rapport, asp: dict, uitkomsten: dict[str, Uitkomst], jaar: in
                                               "meerdere tabellen vergeleken",
          kort=("Regel wijkt af tussen tabellen", "Zelfde post, verschillende bedragen; controleer de koppeling."))
 
-    # Regels die nu in alle kolommen nihil zijn: het sjabloon houdt ze vast, de accountant beslist
+    # Regels die nu in alle kolommen nihil zijn: weglaten als de samensteller dat koos, anders alleen melden
     nul = []
-    for t in rap.tabellen:
+    if nihil_weg:
+        plan = nihil_plan(rap, uitkomsten)
+        if plan.weg:
+            ctrl(OK, "Nihil-regels weggelaten", ", ".join(plan.weg))
+        if plan.blijft:
+            ctrl(LET_OP, "Nihil-regels die zijn blijven staan", ", ".join(plan.blijft),
+                 kort=("Nihil-regels blijven staan", f"{', '.join(dict.fromkeys(n.split(' (')[0] for n in plan.blijft))}"
+                                                     ": nihil, maar niet automatisch weg te laten; controleer."))
+    for t in rap.tabellen if not nihil_weg else []:
         cellen = nieuwe_tabelcellen(t, uitkomsten)
         for r in t.rijen:
-            waarden = [w for w in cellen.get(r.id, {}).values() if w != "?"]
+            waarden = [w for w in cellen.get(r.id, {}).values() if is_bedrag(w)]
             if r.label and waarden and all(bedrag(w) == 0 for w in waarden):
                 nul.append(f"{r.label} (p. {t.pagina})")
     if nul:
         ctrl(LET_OP, "Regels die in alle kolommen nihil zijn", ", ".join(nul),
              kort=("Lege regels in het rapport", f"{', '.join(dict.fromkeys(n.split(' (')[0] for n in nul))}: "
                                                  "overal nihil; eventueel weglaten."))
+
+    pct = [(t, r, nieuwe_procenten(t, uitkomsten).get(r.id)) for t in rap.tabellen for r in t.rijen]
+    pct = [(t, r, x) for t, r, x in pct if x]
+    if pct:
+        mis = [f"{r.label or 'totaal'} (p. {t.pagina}): {x[2]}" for t, r, x in pct if x[1] == "?"]
+        ctrl(FOUT if mis else OK, "Percentages ('% omzet') herberekend",
+             "; ".join(mis) if mis else f"{len(pct)} percentages, eerst nagerekend op {rap.verslagjaar}",
+             kort=("Percentage niet te berekenen", "Kolom '% omzet' bevat '?'; controleer de omzetregel."))
 
     act = [u for u in uitkomsten.values() if u.rij.label.lower() == "activa" and _is_overzicht(u.tabel)]
     pas = [u for u in uitkomsten.values() if u.rij.label.lower() == "passiva" and _is_overzicht(u.tabel)]
@@ -512,13 +537,109 @@ _JAAR_TOKEN = re.compile(r"^(\d{2}-\d{2}-)?(\d{4})$")
 _PAD = 5.4                                       # rechter binnenmarge van bedragen in een cel
 
 
-def _vervang_tekst(t: str, vorige_seg: str, oud_jaar: int, datum: str) -> str:
+_PERIODE = re.compile(r"\b\d{1,2} (?:" + "|".join(MAANDEN) + r") \d{4}( - | t/m | tot en met )31 december (\d{4})\b")
+_OPRICHTING = re.compile(r"opgericht|oprichting", re.I)
+
+
+def _vervang_tekst(t: str, vorige_seg: str, oud_jaar: int, datum: str, eerste: bool = False) -> str:
     if _DATUM.fullmatch(t.strip()) and vorige_seg.strip().lower().startswith("gegenereerd"):
         return datum
     m = re.fullmatch(r"([A-Z][\w .'-]{1,40}), " + _DATUM.pattern, t.strip())
     if m:                                        # plaats + datum (ondertekening)
         return f"{m.group(1)}, {datum}"
+    if eerste:                                   # eerste (soms verlengd) boekjaar -> gewoon kalenderjaar
+        if _OPRICHTING.search(t):
+            return t                             # de oprichtingsdatum verandert niet
+        nieuw = oud_jaar + 1
+        t = re.sub(rf"\b\d{{4}}/{oud_jaar}\b", str(nieuw), t)                        # 2022/2023 -> 2024
+        t = _PERIODE.sub(lambda m: f"1 januari {nieuw}{m.group(1)}31 december {nieuw}"
+                         if int(m.group(2)) == oud_jaar else m.group(0), t)
     return re.sub(rf"\b{oud_jaar}\b", str(oud_jaar + 1), t)
+
+
+# --------------------------------------------------------------------------
+# Eerste jaarverslag: elke tabel krijgt een kolom voor vorig jaar
+# --------------------------------------------------------------------------
+def is_eerste_jaarverslag(rap: Rapport) -> bool:
+    """Alle tabellen hebben precies één jaar: het bedrijf had nog geen vorig boekjaar."""
+    return bool(rap.tabellen) and all(len(t.jaren) == 1 for t in rap.tabellen)
+
+
+def voeg_vorig_jaar_toe(rap: Rapport) -> int:
+    """Maakt van een eerste jaarverslag (één jaarkolom) een sjabloon met twee jaarkolommen, zoals het
+    rapportageprogramma dat zelf doet: dezelfde tabelbreedte, elke cel half zo breed, het verslagjaar links
+    en een lege jaargroep rechts. Het doorrollen schuift het oude jaar daarna naar rechts ('Vorig jaar').
+    Geeft het aantal aangepaste tabellen."""
+    if rap.eerste_jaar or not is_eerste_jaarverslag(rap):
+        return 0
+    for p in rap.paginas:
+        for t in p.tabellen:
+            _verdubbel(p, t)
+    rap.eerste_jaar = True
+    return len(rap.tabellen)
+
+
+def _verdubbel(p, t: Tabel) -> None:
+    from .rapportlezer import Lijn, Segment
+    oud = list(t.cellen)
+    n = len(oud)
+    links, rechts = oud[0][0], oud[-1][1]
+    w = (rechts - links) / (2 * n)
+    nieuw = [(round(links + i * w, 2), round(links + (i + 1) * w, 2)) for i in range(2 * n)]
+    half = n * w
+
+    def cel(x: float) -> int:
+        for i, (a, b) in enumerate(oud):
+            if a <= x <= b:
+                return i
+        return min(range(n), key=lambda i: min(abs(oud[i][0] - x), abs(oud[i][1] - x)))
+
+    def kaart(x: float, i: int) -> float:
+        return nieuw[i][0] + (x - oud[i][0]) * w / (oud[i][1] - oud[i][0])
+
+    eigen = [l for l in p.lijnen if t.top - 0.5 <= l.top <= t.eind + 0.5 and l.x0 >= TABEL_X - 5]
+    for l in eigen:
+        p.lijnen.remove(l)
+        i0, i1 = cel(l.x0 + 0.01), cel(max(l.x0, l.x1 - 0.01))
+        if l.top < t.kop_onder + 0.5:
+            # koplijnen: één lijnstuk per cel (de onderlijn van de kop bepaalt bij het inlezen de cellen)
+            for i in [*range(i0, i1 + 1), *range(i0 + n, i1 + n + 1)]:
+                p.lijnen.append(Lijn(nieuw[i][0], nieuw[i][1], l.top, l.hoogte, l.kleur))
+            continue
+        x0 = kaart(l.x0, i0)
+        x1 = x0 + (l.x1 - l.x0) if l.x1 - l.x0 < 1 else kaart(l.x1, i1)   # hoekjes van dubbele lijnen houden hun maat
+        p.lijnen += [Lijn(x0, x1, l.top, l.hoogte, l.kleur), Lijn(x0 + half, x1 + half, l.top, l.hoogte, l.kleur)]
+
+    for kr in t.koprijen:
+        segs = [s for s in kr.segmenten if s.x0 >= TABEL_X]
+        jaarrij = any(_JAAR_TOKEN.match(s.tekst) for s in segs)
+        for s in segs:
+            i = cel(s.x1 - 0.01)
+            x1 = nieuw[i][1] - (oud[i][1] - s.x1)          # zelfde rechter binnenmarge
+            s.x0, s.x1 = x1 - (s.x1 - s.x0), x1
+            if not jaarrij:                                # 'Verslagjaar' krijgt 'Vorig jaar' ernaast
+                tekst = "Vorig jaar" if s.tekst.strip().lower() == "verslagjaar" else s.tekst
+                kr.segmenten.append(Segment(tekst, s.x1 + half - _breedte(tekst, kr.size, kr.vet), s.x1 + half))
+    t.cellen = nieuw
+    t.jaren = [t.jaren[0], t.jaren[0] - 1]
+
+
+_JAARTAL = re.compile(r"\b(?:19|20)\d{2}\b")
+_EERSTE_WOORDEN = re.compile(r"opgericht|oprichting|eerste boekjaar|verlengd boekjaar", re.I)
+
+
+def teksten_eerste_jaar(rap: Rapport) -> list[str]:
+    """Tekstregels in een eerste jaarverslag die over de oprichting of een (verlengd) eerste boekjaar gaan:
+    die moet de samensteller zelf nalezen."""
+    uit = []
+    for p in rap.paginas:
+        for r in p.regels:
+            if r.tabel is not None:
+                continue
+            ouder = any(int(j) < rap.verslagjaar for j in _JAARTAL.findall(r.tekst))
+            if ouder or _EERSTE_WOORDEN.search(r.tekst):
+                uit.append(f"p. {p.nr}: “{r.tekst[:80]}{'…' if len(r.tekst) > 80 else ''}”")
+    return uit
 
 
 def _kleur_css(k: tuple) -> str:
@@ -538,11 +659,150 @@ def nieuwe_tabelcellen(t: Tabel, uitkomsten: dict[str, Uitkomst]) -> dict[str, d
         for cel, tekst in r.waarden.items():         # oude kolommen één jaargroep opschuiven
             if cel + g < n:
                 cellen[cel + g] = tekst
+        for cel, tekst in r.procenten.items():
+            if cel + g < n:
+                cellen[cel + g] = tekst
         u = uitkomsten.get(r.id)
         if u is not None:
             cellen[u.offset] = _cel_tekst(u.nieuw)
         uit[r.id] = cellen
+    for rid, (cel, tekst, _) in nieuwe_procenten(t, uitkomsten).items():
+        uit[rid][cel] = tekst
     return uit
+
+
+def nieuwe_procenten(t: Tabel, uitkomsten: dict[str, Uitkomst]) -> dict[str, tuple[int, str, str]]:
+    """Kolom '% omzet': per rij (cel, nieuw percentage, melding). De basis is de regel met 100,0%.
+    Elk percentage wordt eerst nagerekend op het oude jaar; klopt dat niet, dan '?' (met melding)."""
+    g = t.groep
+    basis = next((uitkomsten[r.id] for r in t.rijen if r.id in uitkomsten
+                  and any(c < g and procent(v) == 100 for c, v in r.procenten.items())), None)
+    uit = {}
+    for r in t.rijen:
+        for cel, oud in r.procenten.items():
+            if cel >= g:
+                continue
+            u = uitkomsten.get(r.id)
+            if basis is None or u is None or not basis.oud:
+                uit[r.id] = (cel, "?", "geen basisregel (100,0%) gevonden")
+            elif abs(u.oud / basis.oud * 100 - procent(oud)) > 0.1:
+                uit[r.id] = (cel, "?", f"{oud} is niet na te rekenen op het oude jaar")
+            elif u.nieuw is None or basis.nieuw is None or not basis.nieuw:
+                uit[r.id] = (cel, "?", "nieuw bedrag of nieuwe omzet onbekend")
+            else:
+                uit[r.id] = (cel, f"{u.nieuw / basis.nieuw * 100:.1f}".replace(".", ",") + "%", "")
+    return uit
+
+
+# --------------------------------------------------------------------------
+# Nihil-regels weglaten (op verzoek van de samensteller)
+# --------------------------------------------------------------------------
+@dataclass
+class Nihil:
+    rijen: set[str] = field(default_factory=set)                  # weggelaten regels (rij-id)
+    secties: dict[tuple[int, int], tuple[float, float]] = field(default_factory=dict)  # (pagina, tabel) -> band
+    weg: list[str] = field(default_factory=list)                  # voor het controlerapport
+    blijft: list[str] = field(default_factory=list)               # nihil, maar niet veilig weg te laten
+
+
+def _is_nihil(cellen: dict[int, str]) -> bool:
+    bedragen = [w for w in cellen.values() if not is_procent(w)]
+    return bool(bedragen) and all(is_bedrag(w) and bedrag(w) == 0 for w in bedragen)
+
+
+def _is_kop(r) -> bool:
+    return r.vet and 10.8 <= r.size < 17.5 and r.tabel is None
+
+
+def _sectie(p, t: Tabel) -> tuple[float, float] | None:
+    """Band (van, tot) van een toelichting die helemaal nihil is: de kop boven de tabel tot de volgende kop
+    (of de voettekst). None als dat niet eenduidig is (kop op een andere pagina, meer tabellen onder de kop)."""
+    boven = [r for r in p.regels if r.top < t.top and r.tabel is None]
+    if not boven or not _is_kop(boven[-1]) or boven[-1].tekst != t.kop:
+        return None
+    van = boven[-1].top
+    if any(van < o.top < t.top for o in p.tabellen if o is not t):
+        return None
+    na = [r.top for r in p.regels if r.top > t.eind + 6 and r.tabel is None and (_is_kop(r) or r.size >= 17.5)]
+    tot = min(na) if na else _voet_top(p)
+    if any(t.eind < o.top < tot for o in p.tabellen):
+        return None
+    return van, tot
+
+
+def _voet_top(p) -> float:
+    """Bovenkant van de voettekst (logo, paginanummer): wat daaronder staat schuift nooit mee."""
+    onder = [r.top for r in p.regels if r.top > p.hoogte * 0.8 and r.tabel is None]
+    onder += [a.top for a in p.afbeeldingen if a.top > p.hoogte * 0.8]
+    return min(onder) if onder else p.hoogte
+
+
+def nihil_plan(rap: Rapport, uitkomsten: dict[str, Uitkomst]) -> Nihil:
+    """Welke regels zijn in alle kolommen nihil, en welke daarvan kunnen veilig weg:
+    - een gewone regel met omschrijving (niet vet): weg, de rest van de pagina sluit aan;
+    - een tabel die helemaal nihil is: de hele toelichting (kop, tabel, tekst) weg;
+    - een groep waarvan regels én totaal nihil zijn, of een vette regel: blijft staan (melding)."""
+    n = Nihil()
+    paginas = {p.nr: p for p in rap.paginas}
+    for t in rap.tabellen:
+        cel = nieuwe_tabelcellen(t, uitkomsten)
+        nihil = {r.id for r in t.rijen if _is_nihil(cel[r.id])}
+        if not nihil:
+            continue
+        naam = lambda r: f"{r.label or 'totaal ' + (r.groep or t.kop)} (p. {t.pagina})"  # noqa: E731
+        if len(nihil) == len(t.rijen):
+            band = _sectie(paginas[t.pagina], t)
+            if band:
+                n.secties[(t.pagina, t.index)] = band
+                n.weg.append(f"toelichting {t.kop} (p. {t.pagina})")
+            else:
+                n.blijft += [naam(r) for r in t.rijen if r.label]
+            continue
+        groep: list[Rij] = []
+        for r in t.rijen + [None]:
+            if r is not None and not (r.regel.vet and not r.label):
+                groep.append(r)
+                continue
+            heel = r is not None and r.id in nihil and groep and all(g.id in nihil for g in groep)
+            for g in groep:
+                if g.id not in nihil:
+                    continue
+                if heel or g.regel.vet:
+                    n.blijft.append(naam(g))
+                else:
+                    n.rijen.add(g.id)
+                    n.weg.append(naam(g))
+            groep = []
+    return n
+
+
+def _verschuivingen(p, nihil: Nihil) -> tuple[set[int], list[tuple[float, float]], list[tuple[float, float]]]:
+    """Voor één pagina: weg te laten regels (id), banden die helemaal weg gaan, en schuifpunten (vanaf, omhoog)."""
+    weg_regels: set[int] = set()
+    banden, schuif = [], []
+    for t in p.tabellen:
+        band = nihil.secties.get((p.nr, t.index))
+        if band:
+            banden.append(band)
+            schuif.append((band[1], band[1] - band[0]))
+            continue
+        lichaam = [r for r in p.regels if r.tabel == t.index and r.top > t.kop_onder]
+        for rij in t.rijen:
+            if rij.id not in nihil.rijen:
+                continue
+            eigen = [rij.regel, *rij.extra]
+            laatste = eigen[-1]
+            vorige = [r for r in lichaam if r.top < rij.regel.top]
+            volgende = [r for r in lichaam if r.top > laatste.top]
+            if vorige:
+                stap = rij.regel.top - vorige[-1].top
+            elif volgende:
+                stap = volgende[0].top - laatste.top
+            else:
+                continue
+            weg_regels |= {id(r) for r in eigen}
+            schuif.append((laatste.top + 0.01, laatste.top - rij.regel.top + stap))
+    return weg_regels, banden, schuif
 
 
 def _nieuwe_koppen(t: Tabel) -> dict[int, dict[int, str]]:
@@ -576,7 +836,7 @@ def tekstregels(rap: Rapport, datum: str) -> dict[str, tuple]:
                 continue
             delen, vorige = [], ""
             for sg in regel.segmenten:
-                delen.append(_vervang_tekst(sg.tekst, vorige, rap.verslagjaar, datum))
+                delen.append(_vervang_tekst(sg.tekst, vorige, rap.verslagjaar, datum, rap.eerste_jaar))
                 vorige = sg.tekst
             uit[f"p{p.nr}l{i}"] = (p.nr, regel, " ".join(delen))
     return uit
@@ -599,8 +859,9 @@ def inhoud_links(rap: Rapport, p) -> list[tuple[int, float, float, float, float]
 
 
 def render_html(rap: Rapport, uitkomsten: dict[str, Uitkomst], datum: str, concept: bool,
-                tekst: dict[str, str] | None = None) -> str:
+                tekst: dict[str, str] | None = None, nihil_weg: bool = False) -> str:
     tekst = tekst or {}
+    plan = nihil_plan(rap, uitkomsten) if nihil_weg else Nihil()
     oud_jaar = rap.verslagjaar
     delen = ["""<!doctype html><html lang="nl"><head><meta charset="utf-8"><style>
 @page { size: A4; margin: 0; }
@@ -626,15 +887,28 @@ body { font-family: Helvetica, Arial, sans-serif; -webkit-print-color-adjust: ex
 
     for p in rap.paginas:
         delen.append(f'<section class="pg" id="p{p.nr}">')
+        weg_regels, banden, schuif_punten = _verschuivingen(p, plan)
+        voet = _voet_top(p)
+
+        def weg(y: float) -> bool:
+            return any(a - 0.5 <= y < b - 0.5 for a, b in banden)
+
+        def schuif(y: float) -> float:              # nieuwe positie na het weglaten van nihil-regels
+            return y if y >= voet - 0.5 else y - sum(d for v, d in schuif_punten if y >= v - 0.5)
+
         for a in p.afbeeldingen:
-            delen.append(f'<img class="l" style="left:{a.x0:.2f}pt;top:{a.top:.2f}pt;width:{a.x1 - a.x0:.2f}pt;'
+            if weg(a.top):
+                continue
+            delen.append(f'<img class="l" style="left:{a.x0:.2f}pt;top:{schuif(a.top):.2f}pt;width:{a.x1 - a.x0:.2f}pt;'
                          f'height:{a.bottom - a.top:.2f}pt" src="data:image/png;base64,{base64.b64encode(a.png).decode()}">')
         # Lijnen als SVG (vector): exacte diktes blijven behouden, zodat dit rapport volgend jaar
         # zelf weer als 'oud rapport' kan worden ingelezen (HTML-divs worden op pixels afgerond).
         delen.append(f'<svg class="lijnen" width="{p.breedte}pt" height="{p.hoogte}pt" '
                      f'viewBox="0 0 {p.breedte} {p.hoogte}" xmlns="http://www.w3.org/2000/svg">')
         for l in p.lijnen:
-            delen.append(f'<rect x="{l.x0:.2f}" y="{l.top:.2f}" width="{max(l.x1 - l.x0, 0.1):.2f}" '
+            if weg(l.top):
+                continue
+            delen.append(f'<rect x="{l.x0:.2f}" y="{schuif(l.top):.2f}" width="{max(l.x1 - l.x0, 0.1):.2f}" '
                          f'height="{max(l.hoogte, 0.1):.2f}" fill="{_kleur_css(l.kleur)}" shape-rendering="crispEdges"/>')
         delen.append("</svg>")
         tabellen = {t.index: t for t in p.tabellen}
@@ -642,44 +916,47 @@ body { font-family: Helvetica, Arial, sans-serif; -webkit-print-color-adjust: ex
         koppen_per_tabel = {t.index: _nieuwe_koppen(t) for t in p.tabellen}
         rij_per_regel = {id(r.regel): r for t in p.tabellen for r in t.rijen}
         for i, regel in enumerate(p.regels):
+            if id(regel) in weg_regels or weg(regel.top):
+                continue
+            top = schuif(regel.top)
             t = tabellen.get(regel.tabel) if regel.tabel is not None else None
             if t is not None and regel in t.koprijen:
                 ki = t.koprijen.index(regel)
                 for s in regel.segmenten:
                     if s.x0 < TABEL_X:
-                        delen.append(tekst_div(s.tekst, s.x0, regel.top, regel.size, regel.vet, regel.kleur, False))
+                        delen.append(tekst_div(s.tekst, s.x0, top, regel.size, regel.vet, regel.kleur, False))
                 if ki in koppen_per_tabel[t.index]:
                     for cel, celtekst in koppen_per_tabel[t.index][ki].items():
                         x1 = t.cellen[cel][1] - _PAD
-                        delen.append(tekst_div(celtekst, x1, regel.top, regel.size, regel.vet, regel.kleur, True))
+                        delen.append(tekst_div(celtekst, x1, top, regel.size, regel.vet, regel.kleur, True))
                 else:
                     for s in regel.segmenten:
                         if s.x0 >= TABEL_X:
-                            delen.append(tekst_div(s.tekst, s.x1, regel.top, regel.size, regel.vet, regel.kleur, True))
+                            delen.append(tekst_div(s.tekst, s.x1, top, regel.size, regel.vet, regel.kleur, True))
                 continue
             rij = rij_per_regel.get(id(regel))
             if t is not None and rij is not None:
                 for s in regel.segmenten:
                     if s.x0 < TABEL_X:
-                        delen.append(tekst_div(s.tekst, s.x0, regel.top, regel.size, regel.vet, regel.kleur, False))
+                        delen.append(tekst_div(s.tekst, s.x0, top, regel.size, regel.vet, regel.kleur, False))
                 for cel, celtekst in cellen_per_tabel[t.index][rij.id].items():
                     x1 = t.cellen[cel][1] - _PAD
-                    delen.append(tekst_div(celtekst, x1, regel.top, regel.size, regel.vet, regel.kleur, True))
+                    delen.append(tekst_div(celtekst, x1, top, regel.size, regel.vet, regel.kleur, True))
                 continue
             if f"p{p.nr}l{i}" in tekst:                # aangepast via de chat: hele regel, links uitgelijnd
                 if tekst[f"p{p.nr}l{i}"].strip():
-                    delen.append(tekst_div(tekst[f"p{p.nr}l{i}"], regel.segmenten[0].x0, regel.top, regel.size,
+                    delen.append(tekst_div(tekst[f"p{p.nr}l{i}"], regel.segmenten[0].x0, top, regel.size,
                                            regel.vet, regel.kleur, False))
                 continue
             vorige = ""
             for s in regel.segmenten:
-                nieuw = _vervang_tekst(s.tekst, vorige, oud_jaar, datum)
+                nieuw = _vervang_tekst(s.tekst, vorige, oud_jaar, datum, rap.eerste_jaar)
                 rechts = s.x0 >= TABEL_X and (is_bedrag(s.tekst) or bool(_JAAR_TOKEN.match(s.tekst)))
-                delen.append(tekst_div(nieuw, s.x1 if rechts else s.x0, regel.top, regel.size, regel.vet,
+                delen.append(tekst_div(nieuw, s.x1 if rechts else s.x0, top, regel.size, regel.vet,
                                        regel.kleur, rechts))
                 vorige = s.tekst
-        delen += [f'<a class="toc" href="#p{n}" style="left:{x0:.2f}pt;top:{top:.2f}pt;width:{x1 - x0:.2f}pt;'
-                  f'height:{h:.2f}pt"></a>' for n, x0, top, x1, h in inhoud_links(rap, p)]
+        delen += [f'<a class="toc" href="#p{n}" style="left:{x0:.2f}pt;top:{schuif(y):.2f}pt;width:{x1 - x0:.2f}pt;'
+                  f'height:{h:.2f}pt"></a>' for n, x0, y, x1, h in inhoud_links(rap, p)]
         if concept:
             delen.append('<div class="wm">CONCEPT</div>')
         delen.append("</section>")
@@ -688,12 +965,12 @@ body { font-family: Helvetica, Arial, sans-serif; -webkit-print-color-adjust: ex
 
 
 def render_pdf(rap: Rapport, uitkomsten: dict[str, Uitkomst], datum: str, concept: bool, uit_pdf: Path,
-               tekst: dict[str, str] | None = None) -> Path:
+               tekst: dict[str, str] | None = None, nihil_weg: bool = False) -> Path:
     uit_pdf = Path(uit_pdf)
     uit_pdf.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
         h = Path(tmp) / "rapport.html"
-        h.write_text(render_html(rap, uitkomsten, datum, concept, tekst), encoding="utf-8")
+        h.write_text(render_html(rap, uitkomsten, datum, concept, tekst, nihil_weg), encoding="utf-8")
         if uit_pdf.exists():
             uit_pdf.unlink()
         r = subprocess.run([chrome_pad(), *chrome_vlaggen(), "--headless=new", "--disable-gpu", "--no-pdf-header-footer",
@@ -763,7 +1040,7 @@ def bewaar_koppelingen(d: Doorrol, pad: Path) -> Path:
 # De ene stap
 # --------------------------------------------------------------------------
 def rol_door(oud_pdf: Path, balans: Path, datum: date, kantoor: dict, ai: ClaudeAI | None, uitmap: Path,
-             voortgang=None, rapport: Rapport | None = None, instructies: str = "") -> Doorrol:
+             voortgang=None, rapport: Rapport | None = None, instructies: str = "", nihil_weg: bool = False) -> Doorrol:
     stap = voortgang or (lambda s, d="": None)
     stap("balans", "")
     asp = lees_asperion(Path(balans))
@@ -780,13 +1057,15 @@ def rol_door(oud_pdf: Path, balans: Path, datum: date, kantoor: dict, ai: Claude
     if rap.verslagjaar != jaar - 1:
         raise DoorrolFout(f"Het oude jaarverslag is van {rap.verslagjaar}, maar de balans is van {jaar}. "
                           f"Upload het jaarverslag {jaar - 1}.")
+    if voeg_vorig_jaar_toe(rap):
+        stap("rapport", f"eerste jaarverslag: kolom {rap.verslagjaar} toegevoegd als vorig jaar")
     stap("rapport", f"{rap.bedrijf}: {len(rap.paginas)} pagina's, {len(rap.tabellen)} tabellen")
 
     start = len(ai.gebruik) if ai else 0
     uitkomsten = koppel(rap, asp, ai, stap, instructies)
 
     stap("aandachtspunten", "")
-    ctrl = controles(rap, asp, uitkomsten, jaar)
+    ctrl = controles(rap, asp, uitkomsten, jaar, nihil_weg)
     kern = kerncijfers(uitkomsten)
     sig = signalen(uitkomsten, ctrl, kern, kantoor)
     waarschuwingen, bron = [], "code"
@@ -810,12 +1089,12 @@ def rol_door(oud_pdf: Path, balans: Path, datum: date, kantoor: dict, ai: Claude
                 signalen=sig, aandachtspunten=punten, aandachtspunten_bron=bron,
                 gebruik=list(ai.gebruik[start:]) if ai else [], kerncijfers=list(kern.values()),
                 asperion_meta=asp["meta"], waarschuwingen=waarschuwingen, bronnen=bronnen(asp),
-                instructies=instructies, asperion=asp, kantoor=kantoor)
+                instructies=instructies, asperion=asp, kantoor=kantoor, nihil_weg=nihil_weg)
     uitmap = Path(uitmap)
     titel = next((r.tekst.split()[0] for r in rap.paginas[0].regels if r.size >= 20), "Jaarrapport")
     naam = f"{rap.bedrijf} {titel} {jaar}"
-    d.pdf = render_pdf(rap, uitkomsten, datum_s, True, uitmap / f"{naam} (concept).pdf")
-    d.definitief = render_pdf(rap, uitkomsten, datum_s, False, uitmap / f"{naam}.pdf")
+    d.pdf = render_pdf(rap, uitkomsten, datum_s, True, uitmap / f"{naam} (concept).pdf", nihil_weg=nihil_weg)
+    d.definitief = render_pdf(rap, uitkomsten, datum_s, False, uitmap / f"{naam}.pdf", nihil_weg=nihil_weg)
     d.rapport_md = schrijf_rapport(d, bronnen(asp), uitmap / f"controlerapport_{jaar}.md")
     bewaar_koppelingen(d, uitmap / "koppelingen.json")
     stap("pdf", d.pdf.name)
@@ -936,15 +1215,15 @@ def pas_aan(d: Doorrol, vraag: str, ai: ClaudeAI | None, gesprek: list[dict] | N
             "controles": [], "paginas": sorted(paginas)}
     if doorgevoerd:
         voor = {k["controle"]: k["status"] for k in d.controles}
-        d.controles = controles(rap, d.asperion, uk, d.jaar)
+        d.controles = controles(rap, d.asperion, uk, d.jaar, d.nihil_weg)
         kern = kerncijfers(uk)
         d.kerncijfers = list(kern.values())
         d.signalen = signalen(uk, d.controles, kern, d.kantoor)
         rang = {OK: 0, LET_OP: 1, FOUT: 2}
         item["controles"] = [f"{k['controle']}: {k['status']}" for k in d.controles
                              if rang[k["status"]] > rang.get(voor.get(k["controle"], OK), 0)]
-        d.pdf = render_pdf(rap, uk, d.datum, True, d.pdf, d.tekstwijzigingen)
-        d.definitief = render_pdf(rap, uk, d.datum, False, d.definitief, d.tekstwijzigingen)
+        d.pdf = render_pdf(rap, uk, d.datum, True, d.pdf, d.tekstwijzigingen, d.nihil_weg)
+        d.definitief = render_pdf(rap, uk, d.datum, False, d.definitief, d.tekstwijzigingen, d.nihil_weg)
     d.aanpassingen.append(item)
     d.rapport_md = schrijf_rapport(d, B, d.rapport_md)
     bewaar_koppelingen(d, d.pdf.parent / "koppelingen.json")

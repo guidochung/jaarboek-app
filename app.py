@@ -802,6 +802,10 @@ instructies = st.text_area(
     "Extra instructies (optioneel)", key="instructies", height=68,
     placeholder="Bijv.: de lening van de DGA is in 2025 volledig afgelost; rekening 1240 hoort bij overige vorderingen.",
     help="Wordt meegegeven aan Claude bij het koppelen en de aandachtspunten. Bedragen blijven altijd uit de balans komen.")
+nihil_weg = st.checkbox(
+    "Nihil-regels weglaten", value=True, key="nihil_weg",
+    help="Regels die in alle jaren 0 zijn verdwijnen uit het jaarverslag (een toelichting die helemaal nihil is "
+         "verdwijnt in zijn geheel). Wat niet veilig weg kan, blijft staan en komt in het controlerapport.")
 
 klaar = oud is not None and balans is not None and ai is not None
 if st.button("Maak jaarverslag", type="primary", disabled=not klaar, icon=":material/auto_awesome:"):
@@ -817,7 +821,8 @@ if st.button("Maak jaarverslag", type="primary", disabled=not klaar, icon=":mate
                 status.update(label=f"{STAP_LABELS.get(stap, stap)}…")
         try:
             st.session_state.resultaat = rol_door(oud_pad, balans_pad, datum, kantoor, ai, map / "uitvoer",
-                                                  voortgang=voortgang, instructies=instructies)
+                                                  voortgang=voortgang, instructies=instructies,
+                                                  nihil_weg=nihil_weg)
             status.update(label="Jaarverslag klaar", state="complete", expanded=False)
         except (DoorrolFout, InvoerFout, RenderFout, AIFout) as e:
             status.update(label="Dat lukte niet", state="error", expanded=False)

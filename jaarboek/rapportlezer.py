@@ -19,6 +19,7 @@ from pathlib import Path
 TABEL_X = 215.0                       # alles rechts hiervan in een tabel is een bedrag/kop
 _BEDRAG = re.compile(r"^-?\d{1,3}(\.\d{3})*$")
 _JAAR = re.compile(r"^(\d{2}-\d{2}-)?(\d{4})$")
+_PROCENT = re.compile(r"^-?\d{1,3},\d%$")
 
 
 def is_bedrag(t: str) -> bool:
@@ -27,6 +28,14 @@ def is_bedrag(t: str) -> bool:
 
 def bedrag(t: str) -> int:
     return int(t.replace(".", ""))
+
+
+def is_procent(t: str) -> bool:
+    return bool(_PROCENT.match(t))
+
+
+def procent(t: str) -> float:
+    return float(t.rstrip("%").replace(",", "."))
 
 
 @dataclass
@@ -80,6 +89,8 @@ class Rij:
     waarden: dict[int, str]            # cel-index -> oorspronkelijke tekst van het bedrag
     groep: str = ""                    # vet label erboven binnen de tabel
     kop: str = ""                      # sectiekop boven de tabel
+    procenten: dict[int, str] = field(default_factory=dict)   # cel-index -> percentage ('% omzet')
+    extra: list[Regel] = field(default_factory=list)          # vervolgregels van een afgebroken omschrijving
 
 
 @dataclass
@@ -124,6 +135,7 @@ class Rapport:
     paginas: list[Pagina]
     verslagjaar: int
     bedrijf: str
+    eerste_jaar: bool = False          # eerste jaarverslag: vorig-jaarkolom is bij het doorrollen toegevoegd
 
     def rijen(self):
         for p in self.paginas:
@@ -287,11 +299,13 @@ def _vind_tabellen(p: Pagina) -> None:
                 # vervolgregel van een afgebroken label, of een vet groepslabel
                 if vorige is not None and label and r.top - vorige.regel.top < 14.5 and not r.vet:
                     vorige.label = (vorige.label + " " + label).strip()
+                    vorige.extra.append(r)
                 elif label:
                     groep_label = label
                 continue
             rij = Rij(id=f"p{p.nr}t{t.index}r{len(t.rijen)}", regel=r, label=label,
-                      waarden={t.cel(s.x1): s.tekst for s in waarde_segs}, groep=groep_label)
+                      waarden={t.cel(s.x1): s.tekst for s in waarde_segs}, groep=groep_label,
+                      procenten={t.cel(s.x1): s.tekst for s in r.segmenten if s.x0 >= TABEL_X and is_procent(s.tekst)})
             t.rijen.append(rij)
             vorige = rij
         # jaren uit de kop: de kopregel met jaartallen/data
