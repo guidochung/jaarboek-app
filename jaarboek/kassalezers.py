@@ -155,7 +155,9 @@ def _excel_rijen(bron, naam: str) -> list[tuple]:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")              # "Workbook contains no default style"
             wb = openpyxl.load_workbook(bron, data_only=True, read_only=True)
-            rijen = [tuple(r) for r in wb.worksheets[0].iter_rows(values_only=True)]
+            ws = wb.worksheets[0]
+            ws.reset_dimensions()       # sommige exports (Benji's) zeggen 'A1' terwijl er 40 rijen zijn
+            rijen = [tuple(r) for r in ws.iter_rows(values_only=True)]
             wb.close()
     except Exception as e:                               # noqa: BLE001 - kapot of geen Excel
         raise OmzetFout(f"{naam}: kan dit Excel-bestand niet openen ({e}).") from None

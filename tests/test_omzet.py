@@ -158,6 +158,28 @@ def test_betaalwijze_koppeling_gaat_voor_standaard(bellini):
     assert (contant.rekening, contant.herkomst) == ("1250", "koppeling")
 
 
+@pytest.mark.parametrize("slug, bedrijf, totalen, pin", [
+    ("benjis_nieuw_west", "Benji's Nieuw West",
+     {9: (D("78578.36"), D("6488.12")), 21: (D("884.00"), D("153.42")), 0: (D("130.10"), D("0.00"))}, D("76411.37")),
+    ("benjis_west", "Benji's West",
+     {9: (D("75037.67"), D("6195.77")), 21: (D("1217.00"), D("211.21")), 0: (D("132.10"), D("0.00"))}, D("71420.46")),
+])
+def test_benjis_export_met_foute_werkbladgrootte(slug, bedrijf, totalen, pin):
+    """Benji's exporteert met <dimension ref="A1"/>: read_only openpyxl zag dan alleen cel A1 (geen datums)."""
+    from jaarboek.kassa_claude import _excel_tekst
+
+    namen = (f"{slug}_dagrapport_2026-11.xlsx", f"{slug}_productrapport_2026-11.xlsx")
+    k = lees_omzet([(n, DATA / n) for n in namen])
+    assert (k.bedrijf, k.start.isoformat(), k.eind.isoformat(), k.dagen) == (bedrijf, "2026-11-01", "2026-11-30", 30)
+    assert k.totalen == totalen
+    assert next(b.bedrag for b in k.betalingen if b.soort == "pin") == pin
+    status = {c["controle"]: c["status"] for c in _boeking(k).controles}
+    assert status["Rapporten horen bij elkaar"] == "OK"
+    assert all(status[f"Omzet {t}% gelijk aan dagrapport"] == "OK" for t in totalen)
+    # ook Claude (terugvaloptie) krijgt alle 40 rijen te zien, niet alleen de titel
+    assert "Start date" in _excel_tekst((DATA / namen[0]).read_bytes(), namen[0])
+
+
 # --------------------------------------------------------------------------
 # Nieuwe kassasystemen (PDF): uitkomst in Asperion = schermafdruk van het kantoor
 # --------------------------------------------------------------------------

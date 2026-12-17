@@ -144,7 +144,8 @@ def _excel_tekst(data: bytes, naam: str) -> str:
             wb = openpyxl.load_workbook(io.BytesIO(data), data_only=True, read_only=True)
             delen = []
             for ws in wb.worksheets:
-                rijen = [" | ".join(_cel(c) for c in r).rstrip(" |") for r in ws.iter_rows(values_only=True)]
+                ws.reset_dimensions()   # foute werkbladgrootte in de export ('A1') niet vertrouwen
+                rijen =[" | ".join(_cel(c) for c in r).rstrip(" |") for r in ws.iter_rows(values_only=True)]
                 delen.append(f"--- blad {ws.title} ---\n" + "\n".join(r for r in rijen if r.strip(" |")))
             wb.close()
     except Exception as e:                               # noqa: BLE001
