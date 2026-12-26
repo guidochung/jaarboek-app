@@ -23,6 +23,7 @@ from pathlib import Path
 
 from .ai import AIFout, ClaudeAI, Gebruik
 from . import fiscaal as fisc
+from . import toelichtingen as toel
 from .berekenen import FOUT, LET_OP, OK
 from .inlezen import boekjaar, lees_asperion
 from .rapportlezer import TABEL_X, Rapport, Rij, Tabel, bedrag, is_bedrag, is_procent, lees_rapport, procent
@@ -87,6 +88,7 @@ class Doorrol:
     soort: str = ""                                                  # eenmanszaak, vof of bv ("" = niet gekozen)
     fiscaal: fisc.FiscalePositie | None = None                       # alleen bij een bv
     soort_controles: list[dict] = field(default_factory=list)        # rechtsvorm en fiscale pagina
+    toelichtingen: list[tuple[str, str]] | None = None               # onderdelen in 'Toelichting op de jaarrekening'
 
     @property
     def status_telling(self) -> dict:
@@ -840,7 +842,8 @@ def tekstregels(rap: Rapport, datum: str) -> dict[str, tuple]:
                 continue
             delen, vorige = [], ""
             for sg in regel.segmenten:
-                delen.append(_vervang_tekst(sg.tekst, vorige, rap.verslagjaar, datum, rap.eerste_jaar))
+                delen.append(sg.tekst if regel.klaar else
+                             _vervang_tekst(sg.tekst, vorige, rap.verslagjaar, datum, rap.eerste_jaar))
                 vorige = sg.tekst
             uit[f"p{p.nr}l{i}"] = (p.nr, regel, " ".join(delen))
     return uit
@@ -962,7 +965,7 @@ body { font-family: Helvetica, Arial, sans-serif; -webkit-print-color-adjust: ex
                 continue
             vorige = ""
             for s in regel.segmenten:
-                nieuw = _vervang_tekst(s.tekst, vorige, oud_jaar, datum, rap.eerste_jaar)
+                nieuw = s.tekst if regel.klaar else _vervang_tekst(s.tekst, vorige, oud_jaar, datum, rap.eerste_jaar)
                 rechts = s.x0 >= TABEL_X and (is_bedrag(s.tekst) or bool(_JAAR_TOKEN.match(s.tekst)))
                 delen.append(tekst_div(nieuw, s.x1 if rechts else s.x0, top, regel.size, regel.vet,
                                        regel.kleur, rechts))
@@ -1056,8 +1059,10 @@ def bewaar_koppelingen(d: Doorrol, pad: Path) -> Path:
 # --------------------------------------------------------------------------
 def rol_door(oud_pdf: Path, balans: Path, datum: date, kantoor: dict, ai: ClaudeAI | None, uitmap: Path,
              voortgang=None, rapport: Rapport | None = None, instructies: str = "", nihil_weg: bool = False,
-            soort: str = "", fiscale_invoer: fisc.FiscaleInvoer | None = None) -> Doorrol:
-    """soort: eenmanszaak, vof of bv. Bij een bv wordt de pagina 'Fiscale positie' berekend in plaats van gekoppeld."""
+            soort: str = "", fiscale_invoer: fisc.FiscaleInvoer | None = None,
+            toelichtingen: list[tuple[str, str]] | None = None) -> Doorrol:
+    """soort: eenmanszaak, vof of bv. Bij een bv wordt de pagina 'Fiscale positie' berekend in plaats van gekoppeld.
+    toelichtingen: (titel, tekst) per onderdeel van 'Toelichting op de jaarrekening'; None = teksten uit het oude rapport."""
     stap = voortgang or (lambda s, d="": None)
     stap("balans", "")
     asp = lees_asperion(Path(balans))
@@ -1074,6 +1079,8 @@ def rol_door(oud_pdf: Path, balans: Path, datum: date, kantoor: dict, ai: Claude
     if rap.verslagjaar != jaar - 1:
         raise DoorrolFout(f"Het oude jaarverslag is van {rap.verslagjaar}, maar de balans is van {jaar}. "
                           f"Upload het jaarverslag {jaar - 1}.")
+    if toelichtingen is not None and toel.zet_secties(rap, toelichtingen) is None:
+        toelichtingen = None                         # het oude rapport heeft die pagina's niet
     soort_ctrl = _controleer_soort(soort, rap.bedrijf)
     positie = None
     if soort == "bv":
@@ -1100,7 +1107,8 @@ def rol_door(oud_pdf: Path, balans: Path, datum: date, kantoor: dict, ai: Claude
     uitkomsten = koppel(rap, asp, ai, stap, instructies)
 
     stap("aandachtspunten", "")
-    ctrl = controles(rap, asp, uitkomsten, jaar, nihil_weg) + soort_ctrl + (positie.controles if positie else [])
+    ctrl = controles(rap, asp, uitkomsten, jaar, nihil_weg) + soort_ctrl + (positie.controles if positie else []) \
+        + (toel.controles(toelichtingen) if toelichtingen is not None else [])
     kern = kerncijfers(uitkomsten)
     sig = signalen(uitkomsten, ctrl, kern, kantoor)
     waarschuwingen, bron = [], "code"
@@ -1125,7 +1133,7 @@ def rol_door(oud_pdf: Path, balans: Path, datum: date, kantoor: dict, ai: Claude
                 gebruik=list(ai.gebruik[start:]) if ai else [], kerncijfers=list(kern.values()),
                 asperion_meta=asp["meta"], waarschuwingen=waarschuwingen, bronnen=bronnen(asp),
                 instructies=instructies, asperion=asp, kantoor=kantoor, nihil_weg=nihil_weg,
-                soort=soort, fiscaal=positie, soort_controles=soort_ctrl)
+                soort=soort, fiscaal=positie, soort_controles=soort_ctrl, toelichtingen=toelichtingen)
     uitmap = Path(uitmap)
     titel = next((r.tekst.split()[0] for r in rap.paginas[0].regels if r.size >= 20), "Jaarrapport")
     naam = f"{rap.bedrijf} {titel} {jaar}"
@@ -1148,7 +1156,8 @@ def _controleer_soort(soort: str, bedrijf: str) -> list[dict]:
 
 def _alle_controles(d: Doorrol) -> list[dict]:
     return (controles(d.rapport, d.asperion, d.uitkomsten, d.jaar, d.nihil_weg) + d.soort_controles
-            + (d.fiscaal.controles if d.fiscaal else []))
+            + (d.fiscaal.controles if d.fiscaal else [])
+            + (toel.controles(d.toelichtingen) if d.toelichtingen is not None else []))
 
 
 def werk_fiscaal_bij(d: Doorrol, invoer: fisc.FiscaleInvoer) -> int:
@@ -1157,13 +1166,38 @@ def werk_fiscaal_bij(d: Doorrol, invoer: fisc.FiscaleInvoer) -> int:
     if invoer.verliezen:
         d.soort_controles = [k for k in d.soort_controles if k["controle"] != "Verlies vorig jaar"]
     nr = fisc.vul_pagina(d.rapport, d.fiscaal, d.nihil_weg)
+    _maak_opnieuw(d)
+    return nr
+
+
+def werk_toelichtingen_bij(d: Doorrol, secties: list[tuple[str, str]]) -> int:
+    """Andere toelichtingen in een al gemaakt jaarverslag zetten (zonder Claude). Geeft het paginanummer."""
+    plek = toel.zet_secties(d.rapport, secties)
+    if plek is None:
+        raise DoorrolFout("Dit jaarverslag heeft geen pagina 'Toelichting op de jaarrekening' om bij te werken.")
+    eerste, laatste, delta = plek
+    # chat-aanpassingen horen bij een pagina en regel: latere pagina's schuiven mee, die in de toelichtingen vervallen
+    oud, d.tekstwijzigingen = d.tekstwijzigingen, {}
+    for k, t in oud.items():
+        pag, regel = (int(x) for x in re.fullmatch(r"p(\d+)l(\d+)", k).groups())
+        if pag < eerste:
+            d.tekstwijzigingen[k] = t
+        elif pag > laatste:
+            d.tekstwijzigingen[f"p{pag + delta}l{regel}"] = t
+    if len(d.tekstwijzigingen) < len(oud):
+        d.waarschuwingen.append("Tekstwijzigingen via de chat in de toelichtingen zijn vervangen door de teksten uit het menu.")
+    d.toelichtingen = secties
+    _maak_opnieuw(d)
+    return eerste
+
+
+def _maak_opnieuw(d: Doorrol) -> None:
     d.controles = _alle_controles(d)
     d.signalen = signalen(d.uitkomsten, d.controles, kerncijfers(d.uitkomsten), d.kantoor)
     d.pdf = render_pdf(d.rapport, d.uitkomsten, d.datum, True, d.pdf, d.tekstwijzigingen, d.nihil_weg)
     d.definitief = render_pdf(d.rapport, d.uitkomsten, d.datum, False, d.definitief, d.tekstwijzigingen, d.nihil_weg)
     d.rapport_md = schrijf_rapport(d, d.bronnen, d.rapport_md)
     bewaar_koppelingen(d, d.pdf.parent / "koppelingen.json")
-    return nr
 
 
 # --------------------------------------------------------------------------

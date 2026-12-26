@@ -53,6 +53,7 @@ class Regel:
     kleur: tuple
     segmenten: list[Segment]
     tabel: int | None = None           # index van de tabel op de pagina, of None
+    klaar: bool = False                # tekst is al van het nieuwe jaar: geen jaartallen vervangen
 
     @property
     def tekst(self) -> str:

@@ -202,3 +202,14 @@ resultaat naar de vennootschapsbelasting en vult de pagina "Fiscale positie" in 
 aftrekposten zijn een voorstel op basis van rekeningnamen (`stel_voor`); de invoer staat in `fiscaal_ui.py`.
 **Elk jaar bijwerken:** het tarief in `TARIEVEN` (nu 2023 t/m 2026). Een onbekend jaar geeft LET OP.
 Niet ondersteund: fiscale eenheid, innovatiebox, achterwaartse verliesverrekening (alleen een melding).
+
+## Toelichtingen (menu met aan/uit)
+
+Onder "Toelichtingen" zet je per onderdeel aan of uit wat er op de pagina "Toelichting op de jaarrekening" komt. De
+standaardteksten staan in `jaarboek/toelichtingen.py` (`CATALOGUS`); een in de app aangepaste standaardtekst staat in de
+database en geldt voor alle bedrijven van het kantoor zonder eigen tekst. Een eigen tekst geldt alleen voor dat bedrijf.
+
+- `{bedrijf}`, `{rechtsvorm}`, `{kvk}` en `{jaar}` worden ingevuld; `[tekst tussen haken]` moet nog worden ingevuld (FOUT).
+- Bij een nieuw bedrijf staat aan wat in het oude jaarverslag staat; een afwijkende oude tekst blijft als eigen tekst staan.
+- De pagina's schuiven op en de paginanummers en inhoudsopgave worden bijgewerkt, zonder Claude. Scherm: `toelichtingen_ui.py`.
+- Zonder database (Streamlit Cloud) gelden de keuzes alleen voor de sessie.

@@ -190,3 +190,21 @@ def test_bedrijf_verwijderen_neemt_alles_mee(db):
     assert db.bedrijven(kid) == [] and db.jaarverslagen(kid) == []
     with db.engine.connect() as c:
         assert c.execute(text("select count(*) from omzet_koppelingen")).scalar() == 0
+
+
+def test_toelichtingen(db):
+    kid, gid = _kantoor(db)
+    ander, _ = _kantoor(db, "Kantoor B", "b@kantoor.nl")
+    b = db.maak_bedrijf(kid, "Securta")["id"]
+    assert db.toelichtingen(kid, b) is None and db.standaard_toelichtingen(kid) == {}
+    db.bewaar_toelichtingen(kid, b, [{"sleutel": "valuta", "aan": True, "tekst": None}], gid)
+    db.bewaar_toelichtingen(kid, b, [{"sleutel": "valuta", "aan": False, "tekst": "é"}], gid)
+    assert db.toelichtingen(kid, b) == [{"sleutel": "valuta", "aan": False, "tekst": "é"}]
+    assert db.toelichtingen(ander, b) is None
+    with pytest.raises(OpslagFout):
+        db.bewaar_toelichtingen(ander, b, [])
+    db.bewaar_standaard_toelichting(kid, "valuta", "Valuta", "Algemeen", "een", gid)
+    db.bewaar_standaard_toelichting(kid, "valuta", "Valuta", "Algemeen", "twee", gid)
+    assert db.standaard_toelichtingen(kid)["valuta"]["tekst"] == "twee" and db.standaard_toelichtingen(ander) == {}
+    db.verwijder_bedrijf(kid, b)
+    assert db.toelichtingen(kid, b) is None

@@ -86,6 +86,26 @@ omzet_koppelingen = Table(
     Column("gewijzigd_door", Integer, ForeignKey("gebruikers.id", ondelete="SET NULL")),
     Column("gewijzigd", DateTime(timezone=True), nullable=False))
 
+toelichting_standaard = Table(                                  # aangepaste standaardteksten, voor alle bedrijven
+    "toelichting_standaard", meta,
+    Column("id", Integer, primary_key=True),
+    Column("kantoor_id", Integer, ForeignKey("kantoren.id", ondelete="CASCADE"), nullable=False, index=True),
+    Column("sleutel", String(100), nullable=False),
+    Column("titel", String(300), nullable=False),
+    Column("groep", String(50)),
+    Column("tekst", Text, nullable=False),
+    Column("gewijzigd_door", Integer, ForeignKey("gebruikers.id", ondelete="SET NULL")),
+    Column("gewijzigd", DateTime(timezone=True), nullable=False),
+    UniqueConstraint("kantoor_id", "sleutel"))
+
+bedrijf_toelichtingen = Table(                                  # aan/uit en eigen teksten per bedrijf
+    "bedrijf_toelichtingen", meta,
+    Column("id", Integer, primary_key=True),
+    Column("bedrijf_id", Integer, ForeignKey("bedrijven.id", ondelete="CASCADE"), nullable=False, unique=True),
+    Column("onderdelen", Text, nullable=False),                 # JSON: [{sleutel, titel, groep, aan, tekst}]
+    Column("gewijzigd_door", Integer, ForeignKey("gebruikers.id", ondelete="SET NULL")),
+    Column("gewijzigd", DateTime(timezone=True), nullable=False))
+
 
 class OpslagFout(Exception):
     pass
@@ -334,6 +354,7 @@ class Opslag:
                 raise OpslagFout("Onbekend bedrijf.")
             c.execute(delete(jaarverslagen).where(jaarverslagen.c.bedrijf_id == bedrijf_id))
             c.execute(delete(omzet_koppelingen).where(omzet_koppelingen.c.bedrijf_id == bedrijf_id))
+            c.execute(delete(bedrijf_toelichtingen).where(bedrijf_toelichtingen.c.bedrijf_id == bedrijf_id))
             c.execute(delete(bedrijven).where(bedrijven.c.id == bedrijf_id))
 
     # ---------------- jaarverslagen ----------------
@@ -455,6 +476,40 @@ class Opslag:
             raise OpslagFout("Een definitief jaarverslag kan niet worden verwijderd; zet het eerst terug naar concept.")
         with self.engine.begin() as c:
             c.execute(delete(jaarverslagen).where(jaarverslagen.c.id == verslag_id))
+
+    # ---------------- toelichtingen ----------------
+    def standaard_toelichtingen(self, kantoor_id: int) -> dict[str, dict]:
+        t = toelichting_standaard.c
+        with self.engine.connect() as c:
+            rijen = c.execute(select(t.sleutel, t.titel, t.groep, t.tekst).where(t.kantoor_id == kantoor_id)
+                              .order_by(t.id)).all()
+        return {r.sleutel: {"titel": r.titel, "groep": r.groep, "tekst": r.tekst} for r in rijen}
+
+    def bewaar_standaard_toelichting(self, kantoor_id: int, sleutel: str, titel: str, groep: str, tekst: str,
+                                     gebruiker_id: int | None = None) -> None:
+        t = toelichting_standaard
+        waarden = dict(titel=titel, groep=groep, tekst=tekst, gewijzigd=nu(), gewijzigd_door=gebruiker_id or None)
+        with self.engine.begin() as c:
+            if c.execute(update(t).where(t.c.kantoor_id == kantoor_id, t.c.sleutel == sleutel)
+                         .values(**waarden)).rowcount == 0:
+                c.execute(insert(t).values(kantoor_id=kantoor_id, sleutel=sleutel, **waarden))
+
+    def toelichtingen(self, kantoor_id: int, bedrijf_id: int) -> list[dict] | None:
+        t = bedrijf_toelichtingen.c
+        with self.engine.connect() as c:
+            tekst = c.scalar(select(t.onderdelen).join(bedrijven, bedrijven.c.id == t.bedrijf_id)
+                             .where(t.bedrijf_id == bedrijf_id, bedrijven.c.kantoor_id == kantoor_id))
+        return json.loads(tekst) if tekst else None
+
+    def bewaar_toelichtingen(self, kantoor_id: int, bedrijf_id: int, onderdelen: list[dict],
+                             gebruiker_id: int | None = None) -> None:
+        t = bedrijf_toelichtingen
+        waarden = dict(onderdelen=json.dumps(onderdelen, ensure_ascii=False), gewijzigd=nu(),
+                       gewijzigd_door=gebruiker_id or None)
+        with self.engine.begin() as c:
+            self._eigen_bedrijf(c, kantoor_id, bedrijf_id)
+            if c.execute(update(t).where(t.c.bedrijf_id == bedrijf_id).values(**waarden)).rowcount == 0:
+                c.execute(insert(t).values(bedrijf_id=bedrijf_id, **waarden))
 
     # ---------------- omzetkoppelingen ----------------
     def omzet_koppeling(self, kantoor_id: int, bedrijf_id: int) -> str | None:

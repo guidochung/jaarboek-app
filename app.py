@@ -30,7 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from jaarboek import KANTOOR_BESTAND, KLANTEN  # noqa: E402
 from jaarboek.ai import MODEL, AIFout, ClaudeAI  # noqa: E402
 from jaarboek.dossier import laad_kantoor  # noqa: E402
-from jaarboek.doorrol import STAPPEN, DoorrolFout, bronnen, formule_tekst, pas_aan, rol_door, werk_fiscaal_bij  # noqa: E402
+from jaarboek.doorrol import STAPPEN, DoorrolFout, bronnen, formule_tekst, pas_aan, rol_door, werk_fiscaal_bij, werk_toelichtingen_bij, zelfde_bedrijf  # noqa: E402
 from jaarboek.fiscaal import SOORTEN  # noqa: E402
 from jaarboek.inlezen import InvoerFout  # noqa: E402
 from jaarboek.kassa_claude import is_foto, kassa_problemen, lees_met_claude  # noqa: E402
@@ -45,6 +45,7 @@ from jaarboek.render import RenderFout, pdf_pagina  # noqa: E402
 from jaarboek.structuur import MAANDEN, fmt  # noqa: E402
 import dossier_ui  # noqa: E402
 import fiscaal_ui  # noqa: E402
+import toelichtingen_ui  # noqa: E402
 
 KANTOOR_PAD = Path(os.environ.get("JAARBOEK_KANTOOR", KANTOOR_BESTAND))
 CONTAINER = bool(os.environ.get("JAARBOEK_CONTAINER")) or sys.platform.startswith("linux")   # gehost
@@ -718,8 +719,6 @@ def _bestanden(res) -> dict:
 
 def bewaar_in_dossier(res, gekozen_id: int, bron: str, balans_naam: str, balans_data: bytes) -> None:
     """Elk gemaakt jaarverslag komt als concept in het dossier, bij het bedrijf uit het rapport."""
-    from jaarboek.doorrol import zelfde_bedrijf
-
     kid = GEBRUIKER.kantoor_id
     gekozen = OPSLAG.bedrijf(kid, gekozen_id) if gekozen_id else None
     gevonden = OPSLAG.vind_bedrijf(kid, res.bedrijf)
@@ -815,6 +814,7 @@ nihil_weg = st.checkbox(
     help="Regels die in alle jaren 0 zijn verdwijnen uit het jaarverslag (een toelichting die helemaal nihil is "
          "verdwijnt in zijn geheel). Wat niet veilig weg kan, blijft staan en komt in het controlerapport.")
 
+toelichtingen = toelichtingen_ui.menu(oud, soort, OPSLAG, GEBRUIKER) if oud is not None else None
 fiscale_invoer = fiscaal_ui.fiscale_invoer(balans) if soort == "bv" and balans is not None else None
 
 klaar = oud is not None and balans is not None and ai is not None and soort is not None \
@@ -833,7 +833,8 @@ if st.button("Maak jaarverslag", type="primary", disabled=not klaar, icon=":mate
         try:
             st.session_state.resultaat = rol_door(oud_pad, balans_pad, datum, kantoor, ai, map / "uitvoer",
                                                   voortgang=voortgang, instructies=instructies,
-                                                  nihil_weg=nihil_weg, soort=soort, fiscale_invoer=fiscale_invoer)
+                                                  nihil_weg=nihil_weg, soort=soort, fiscale_invoer=fiscale_invoer,
+                                                  toelichtingen=toelichtingen.secties() if toelichtingen else None)
             st.session_state.resultaat_balans = hashlib.sha256(balans.getvalue()).hexdigest()
             status.update(label="Jaarverslag klaar", state="complete", expanded=False)
         except (DoorrolFout, InvoerFout, RenderFout, AIFout) as e:
@@ -845,6 +846,9 @@ if st.button("Maak jaarverslag", type="primary", disabled=not klaar, icon=":mate
                               "dossier" if sjabloon is not None and oud.data == sjabloon["pdf_definitief"]
                               else f"upload: {oud.name}",
                               balans.name, balans.getvalue())
+            if toelichtingen:
+                toelichtingen_ui.koppel_aan_bedrijf(OPSLAG, GEBRUIKER, toelichtingen,
+                                                    st.session_state.resultaat_opslag["bedrijf_id"])
         except OpslagFout as e:
             st.error(f"Bewaren in het dossier lukte niet: {e}", icon=":material/error:")
 if not klaar:
@@ -878,7 +882,19 @@ if res:
     if OPSLAG is not None and st.session_state.get("resultaat_opslag"):
         dossier_ui.dossier_regel(OPSLAG, GEBRUIKER, st.session_state.resultaat_opslag)
 
-    # Fiscale invoer gewijzigd na het maken: bijwerken zonder Claude
+    # Toelichtingen of fiscale invoer gewijzigd na het maken: bijwerken zonder Claude
+    if (res.toelichtingen is not None and toelichtingen is not None and zelfde_bedrijf(toelichtingen.bedrijf, res.bedrijf)
+            and toelichtingen.secties(res.jaar) != res.toelichtingen):
+        st.info("De toelichtingen hierboven zijn gewijzigd en staan nog niet in dit jaarverslag.", icon=":material/info:")
+        if st.button("Toelichtingen bijwerken", icon=":material/sync:"):
+            try:
+                with st.spinner("Jaarverslag bijwerken…"):
+                    st.session_state["voorbeeld_pagina"] = werk_toelichtingen_bij(res, toelichtingen.secties(res.jaar))
+                    werk_dossier_bij(res)
+            except (DoorrolFout, RenderFout, OpslagFout) as e:
+                st.error(str(e), icon=":material/error:")
+            else:
+                st.rerun()
     if (res.fiscaal and fiscale_invoer is not None and fiscale_invoer != res.fiscaal.invoer
             and st.session_state.get("resultaat_balans") == hashlib.sha256(balans.getvalue()).hexdigest()):
         st.info("De fiscale positie hierboven is gewijzigd en staat nog niet in dit jaarverslag.", icon=":material/info:")

@@ -217,3 +217,40 @@ def test_streamlit_cloud_demo_gebruikt_geen_kantoorsleutel(monkeypatch, tmp_path
     tekst = _alle_tekst(at)
     assert "Claude niet verbonden" in tekst and SLEUTEL not in tekst
     assert any("een API-sleutel" in c.value for c in at.caption)
+
+
+def test_toelichtingen_menu(tmp_path, monkeypatch):
+    """Aan/uit wordt bij het bedrijf bewaard; een nieuwe standaardtekst geldt ook voor een ander bedrijf."""
+    from conftest import DATA
+    _omgeving(monkeypatch, tmp_path)
+    db = _db(tmp_path)
+    kid = db.lokale_gebruiker("PFC Administraties B.V.").kantoor_id
+    ids = {}
+    for naam, pdf in (("E. van Manen Beheer 2 B.V.", "vanmanen_jaarverslag_2024.pdf"),
+                      ("MISTO Interiors", "misto_jaarrekening_2024.pdf")):
+        ids[naam] = db.maak_bedrijf(kid, naam)["id"]
+        db.bewaar_jaarverslag(kid, ids[naam], 2024, bestandsnaam=pdf, pdf_definitief=(DATA / pdf).read_bytes())
+    manen, misto = ids.values()
+    at = AppTest.from_file(str(BASIS / "app.py"), default_timeout=60).run()
+    at.selectbox(key="jv_bedrijf").set_value(manen).run()
+    aan = lambda: {t.label for t in at.toggle if t.value and t.key.startswith("toel_aan_")}  # noqa: E731
+    assert not at.exception and aan() == {"Vestigingsadres, rechtsvorm en inschrijfnummer handelsregister"}
+    next(t for t in at.toggle if t.label == "Valuta").set_value(True).run()
+    assert not at.exception and "Valuta" in aan()
+    assert next(i for i in db.toelichtingen(kid, manen) if i["sleutel"] == "valuta")["aan"]
+
+    at.button(key="toel_bewerk_valuta").click().run()                     # dialoog opent (invullen kan AppTest niet)
+    assert not at.exception and at.text_area(key="toel_tekst_valuta").value.startswith("De posten in de jaarrekening")
+    from toelichtingen_ui import Keuze, bewaar_tekst
+    items = db.toelichtingen(kid, manen)
+    k = Keuze("E. van Manen Beheer 2 B.V.", manen, items, {}, {})
+    valuta = next(i for i in items if i["sleutel"] == "valuta")
+    g = db.lokale_gebruiker("PFC Administraties B.V.")
+    bewaar_tekst(db, g, k, valuta, "Eigen.")
+    assert next(i for i in db.toelichtingen(kid, manen) if i["sleutel"] == "valuta")["tekst"] == "Eigen."
+    assert db.standaard_toelichtingen(kid) == {}
+    bewaar_tekst(db, g, k, valuta, "E. van Manen Beheer 2 B.V. rekent in euro's.", alle=True)
+    assert next(i for i in db.toelichtingen(kid, manen) if i["sleutel"] == "valuta")["tekst"] is None
+    assert db.standaard_toelichtingen(kid)["valuta"]["tekst"] == "{bedrijf} rekent in euro's."
+    at.selectbox(key="jv_bedrijf").set_value(misto).run()
+    assert not at.exception and any("MISTO Interiors rekent in euro&#x27;s." in h.proto.body for h in at.get("html"))
