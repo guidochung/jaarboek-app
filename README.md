@@ -194,3 +194,11 @@ De 36 tests dekken o.a. het doorrollen van een BV-rapport met 5-jarige meerjaren
 
 - Bedragen worden letterlijk overgenomen zoals Asperion ze toont. Wat Asperion niet toont, wordt opgeteld. Er worden geen afrondingscorrecties gedaan. Verschillen van €1-2 door afronding in Asperion staan als LET OP in de controles.
 - Kortlopend deel van leaseverplichtingen = aflossing in het boekjaar (methode van de vorige jaarrekening).
+
+## Soort bedrijf en fiscale positie (bv)
+
+Bij het uploaden kies je eenmanszaak, vof of bv. Bij een bv rekent `jaarboek/fiscaal.py` (zonder Claude) van het
+resultaat naar de vennootschapsbelasting en vult de pagina "Fiscale positie" in het jaarverslag. Bijtellingen en
+aftrekposten zijn een voorstel op basis van rekeningnamen (`stel_voor`); de invoer staat in `fiscaal_ui.py`.
+**Elk jaar bijwerken:** het tarief in `TARIEVEN` (nu 2023 t/m 2026). Een onbekend jaar geeft LET OP.
+Niet ondersteund: fiscale eenheid, innovatiebox, achterwaartse verliesverrekening (alleen een melding).

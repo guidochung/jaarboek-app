@@ -128,6 +128,8 @@ class Pagina:
     tabellen: list[Tabel]
     titel: str = ""
     afbeeldingen: list[Afbeelding] = field(default_factory=list)
+    vast: list[Regel] = field(default_factory=list)          # al klaar voor het nieuwe jaar (fiscale positie)
+    vaste_lijnen: list[Lijn] = field(default_factory=list)
 
 
 @dataclass

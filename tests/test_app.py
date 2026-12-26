@@ -23,6 +23,11 @@ def test_eenvoudige_app(tmp_path, monkeypatch):
     knop = next(b for b in at.button if b.label == "Maak jaarverslag")
     assert knop.disabled                         # zonder bestanden en sleutel niet te klikken
     assert not at.tabs                            # één venster
+    soort = at.radio(key="soort_0")
+    assert soort.options == ["Eenmanszaak", "Vof", "Bv"] and soort.value is None
+    assert any("het soort bedrijf" in c.value for c in at.caption)
+    soort.set_value("bv").run()
+    assert not at.exception and not any("het soort bedrijf" in c.value for c in at.caption)
     assert at.text_input(key="api_key").value == ""              # sleutelveld (zijbalk), leeg zonder sleutel
 
 

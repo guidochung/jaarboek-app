@@ -22,6 +22,7 @@ from datetime import date
 from pathlib import Path
 
 from .ai import AIFout, ClaudeAI, Gebruik
+from . import fiscaal as fisc
 from .berekenen import FOUT, LET_OP, OK
 from .inlezen import boekjaar, lees_asperion
 from .rapportlezer import TABEL_X, Rapport, Rij, Tabel, bedrag, is_bedrag, is_procent, lees_rapport, procent
@@ -83,6 +84,9 @@ class Doorrol:
     tekstwijzigingen: dict[str, str] = field(default_factory=dict)   # regel-id -> nieuwe tekst
     aanpassingen: list[dict] = field(default_factory=list)           # chatlog: vraag, antwoord, wijzigingen
     nihil_weg: bool = False                                          # nihil-regels weglaten
+    soort: str = ""                                                  # eenmanszaak, vof of bv ("" = niet gekozen)
+    fiscaal: fisc.FiscalePositie | None = None                       # alleen bij een bv
+    soort_controles: list[dict] = field(default_factory=list)        # rechtsvorm en fiscale pagina
 
     @property
     def status_telling(self) -> dict:
@@ -910,7 +914,15 @@ body { font-family: Helvetica, Arial, sans-serif; -webkit-print-color-adjust: ex
                 continue
             delen.append(f'<rect x="{l.x0:.2f}" y="{schuif(l.top):.2f}" width="{max(l.x1 - l.x0, 0.1):.2f}" '
                          f'height="{max(l.hoogte, 0.1):.2f}" fill="{_kleur_css(l.kleur)}" shape-rendering="crispEdges"/>')
+        for l in p.vaste_lijnen:
+            delen.append(f'<rect x="{l.x0:.2f}" y="{l.top:.2f}" width="{l.x1 - l.x0:.2f}" height="{l.hoogte:.2f}" '
+                         f'fill="{_kleur_css(l.kleur)}" shape-rendering="crispEdges"/>')
         delen.append("</svg>")
+        for regel in p.vast:                       # zonder jaartallen te vervangen
+            for s in regel.segmenten:
+                rechts = s.x0 >= TABEL_X
+                delen.append(tekst_div(s.tekst, s.x1 if rechts else s.x0, regel.top, regel.size, regel.vet,
+                                       regel.kleur, rechts))
         tabellen = {t.index: t for t in p.tabellen}
         cellen_per_tabel = {t.index: nieuwe_tabelcellen(t, uitkomsten) for t in p.tabellen}
         koppen_per_tabel = {t.index: _nieuwe_koppen(t) for t in p.tabellen}
@@ -1008,6 +1020,8 @@ def schrijf_rapport(d: Doorrol, B: dict, pad: Path) -> Path:
         r.append(f"| {u.tabel.pagina} | {u.tabel.kop} | {lab} | {fmt(u.oud)} | "
                  f"{fmt(u.bewijs) if u.bewijs is not None else '—'} | {fmt(u.nieuw) if u.nieuw is not None else '?'} | "
                  f"{u.bron} | {formule_tekst(u.termen, B)} | {u.status}{(': ' + u.melding) if u.melding else ''} |")
+    if d.fiscaal:
+        r += fisc.rapport_md(d.fiscaal)
     if d.aanpassingen:
         r += ["", "## Aanpassingen via de chat", ""]
         for n, a in enumerate(d.aanpassingen, 1):
@@ -1030,7 +1044,8 @@ def bewaar_koppelingen(d: Doorrol, pad: Path) -> Path:
               "oud": u.oud, "bewijs": u.bewijs, "nieuw": u.nieuw, "door": u.bron, "termen": u.termen,
               "toelichting": u.toelichting, "status": u.status, "melding": u.melding}
              for i, u in d.uitkomsten.items()]
-    Path(pad).write_text(json.dumps({"jaar": d.jaar, "bedrijf": d.bedrijf, "regels": rijen,
+    Path(pad).write_text(json.dumps({"jaar": d.jaar, "bedrijf": d.bedrijf, "soort": d.soort,
+                                     "fiscaal": fisc.als_dict(d.fiscaal) if d.fiscaal else None, "regels": rijen,
                                      "tekstwijzigingen": d.tekstwijzigingen}, indent=1,
                                     ensure_ascii=False), encoding="utf-8")
     return Path(pad)
@@ -1040,7 +1055,9 @@ def bewaar_koppelingen(d: Doorrol, pad: Path) -> Path:
 # De ene stap
 # --------------------------------------------------------------------------
 def rol_door(oud_pdf: Path, balans: Path, datum: date, kantoor: dict, ai: ClaudeAI | None, uitmap: Path,
-             voortgang=None, rapport: Rapport | None = None, instructies: str = "", nihil_weg: bool = False) -> Doorrol:
+             voortgang=None, rapport: Rapport | None = None, instructies: str = "", nihil_weg: bool = False,
+            soort: str = "", fiscale_invoer: fisc.FiscaleInvoer | None = None) -> Doorrol:
+    """soort: eenmanszaak, vof of bv. Bij een bv wordt de pagina 'Fiscale positie' berekend in plaats van gekoppeld."""
     stap = voortgang or (lambda s, d="": None)
     stap("balans", "")
     asp = lees_asperion(Path(balans))
@@ -1057,6 +1074,24 @@ def rol_door(oud_pdf: Path, balans: Path, datum: date, kantoor: dict, ai: Claude
     if rap.verslagjaar != jaar - 1:
         raise DoorrolFout(f"Het oude jaarverslag is van {rap.verslagjaar}, maar de balans is van {jaar}. "
                           f"Upload het jaarverslag {jaar - 1}.")
+    soort_ctrl = _controleer_soort(soort, rap.bedrijf)
+    positie = None
+    if soort == "bv":
+        positie = fisc.bereken(asp, jaar, fiscale_invoer or fisc.stel_voor(asp))
+        verlies = fisc.verlies_vorig_jaar(rap)
+        if verlies and positie.belastbare_winst > 0 and not positie.invoer.verliezen:
+            soort_ctrl.append({"status": LET_OP, "controle": "Verlies vorig jaar",
+                               "detail": f"jaarverslag {rap.verslagjaar} toont een belastbaar bedrag van {fmt(-verlies)}, "
+                                         "maar er is geen verlies verrekend",
+                               "kort": ("Verlies vorig jaar niet verrekend",
+                                        f"{fmt(verlies)} uit {rap.verslagjaar}; vul dit in als het nog open staat.")})
+        if fisc.maak_pagina(rap):
+            soort_ctrl.append({"status": LET_OP, "controle": "Pagina 'Fiscale positie' toegevoegd",
+                               "detail": f"het oude jaarverslag had die niet; nu pagina {len(rap.paginas)}",
+                               "kort": ("Pagina toegevoegd", f"Fiscale positie staat achteraan, op pagina {len(rap.paginas)}.")})
+        fisc.vul_pagina(rap, positie, nihil_weg)
+        stap("rapport", f"fiscale positie: belastbaar bedrag {fmt(positie.belastbaar_bedrag)}, "
+                        f"vennootschapsbelasting {fmt(positie.berekend)}")
     if voeg_vorig_jaar_toe(rap):
         stap("rapport", f"eerste jaarverslag: kolom {rap.verslagjaar} toegevoegd als vorig jaar")
     stap("rapport", f"{rap.bedrijf}: {len(rap.paginas)} pagina's, {len(rap.tabellen)} tabellen")
@@ -1065,7 +1100,7 @@ def rol_door(oud_pdf: Path, balans: Path, datum: date, kantoor: dict, ai: Claude
     uitkomsten = koppel(rap, asp, ai, stap, instructies)
 
     stap("aandachtspunten", "")
-    ctrl = controles(rap, asp, uitkomsten, jaar, nihil_weg)
+    ctrl = controles(rap, asp, uitkomsten, jaar, nihil_weg) + soort_ctrl + (positie.controles if positie else [])
     kern = kerncijfers(uitkomsten)
     sig = signalen(uitkomsten, ctrl, kern, kantoor)
     waarschuwingen, bron = [], "code"
@@ -1089,7 +1124,8 @@ def rol_door(oud_pdf: Path, balans: Path, datum: date, kantoor: dict, ai: Claude
                 signalen=sig, aandachtspunten=punten, aandachtspunten_bron=bron,
                 gebruik=list(ai.gebruik[start:]) if ai else [], kerncijfers=list(kern.values()),
                 asperion_meta=asp["meta"], waarschuwingen=waarschuwingen, bronnen=bronnen(asp),
-                instructies=instructies, asperion=asp, kantoor=kantoor, nihil_weg=nihil_weg)
+                instructies=instructies, asperion=asp, kantoor=kantoor, nihil_weg=nihil_weg,
+                soort=soort, fiscaal=positie, soort_controles=soort_ctrl)
     uitmap = Path(uitmap)
     titel = next((r.tekst.split()[0] for r in rap.paginas[0].regels if r.size >= 20), "Jaarrapport")
     naam = f"{rap.bedrijf} {titel} {jaar}"
@@ -1099,6 +1135,35 @@ def rol_door(oud_pdf: Path, balans: Path, datum: date, kantoor: dict, ai: Claude
     bewaar_koppelingen(d, uitmap / "koppelingen.json")
     stap("pdf", d.pdf.name)
     return d
+
+
+def _controleer_soort(soort: str, bedrijf: str) -> list[dict]:
+    volgens_naam = fisc.rechtsvorm_uit_naam(bedrijf)
+    if not soort or not volgens_naam or volgens_naam == soort:
+        return []
+    return [{"status": LET_OP, "controle": "Soort bedrijf",
+             "detail": f"gekozen: {fisc.SOORTEN[soort]}, maar de naam is {bedrijf}",
+             "kort": ("Soort bedrijf controleren", f"{fisc.SOORTEN[soort]} gekozen voor {bedrijf}.")}]
+
+
+def _alle_controles(d: Doorrol) -> list[dict]:
+    return (controles(d.rapport, d.asperion, d.uitkomsten, d.jaar, d.nihil_weg) + d.soort_controles
+            + (d.fiscaal.controles if d.fiscaal else []))
+
+
+def werk_fiscaal_bij(d: Doorrol, invoer: fisc.FiscaleInvoer) -> int:
+    """Andere fiscale invoer in een al gemaakt jaarverslag verwerken (zonder Claude). Geeft het paginanummer."""
+    d.fiscaal = fisc.bereken(d.asperion, d.jaar, invoer)
+    if invoer.verliezen:
+        d.soort_controles = [k for k in d.soort_controles if k["controle"] != "Verlies vorig jaar"]
+    nr = fisc.vul_pagina(d.rapport, d.fiscaal, d.nihil_weg)
+    d.controles = _alle_controles(d)
+    d.signalen = signalen(d.uitkomsten, d.controles, kerncijfers(d.uitkomsten), d.kantoor)
+    d.pdf = render_pdf(d.rapport, d.uitkomsten, d.datum, True, d.pdf, d.tekstwijzigingen, d.nihil_weg)
+    d.definitief = render_pdf(d.rapport, d.uitkomsten, d.datum, False, d.definitief, d.tekstwijzigingen, d.nihil_weg)
+    d.rapport_md = schrijf_rapport(d, d.bronnen, d.rapport_md)
+    bewaar_koppelingen(d, d.pdf.parent / "koppelingen.json")
+    return nr
 
 
 # --------------------------------------------------------------------------
@@ -1215,7 +1280,7 @@ def pas_aan(d: Doorrol, vraag: str, ai: ClaudeAI | None, gesprek: list[dict] | N
             "controles": [], "paginas": sorted(paginas)}
     if doorgevoerd:
         voor = {k["controle"]: k["status"] for k in d.controles}
-        d.controles = controles(rap, d.asperion, uk, d.jaar, d.nihil_weg)
+        d.controles = _alle_controles(d)
         kern = kerncijfers(uk)
         d.kerncijfers = list(kern.values())
         d.signalen = signalen(uk, d.controles, kern, d.kantoor)

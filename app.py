@@ -30,7 +30,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from jaarboek import KANTOOR_BESTAND, KLANTEN  # noqa: E402
 from jaarboek.ai import MODEL, AIFout, ClaudeAI  # noqa: E402
 from jaarboek.dossier import laad_kantoor  # noqa: E402
-from jaarboek.doorrol import STAPPEN, DoorrolFout, bronnen, formule_tekst, pas_aan, rol_door  # noqa: E402
+from jaarboek.doorrol import STAPPEN, DoorrolFout, bronnen, formule_tekst, pas_aan, rol_door, werk_fiscaal_bij  # noqa: E402
+from jaarboek.fiscaal import SOORTEN  # noqa: E402
 from jaarboek.inlezen import InvoerFout  # noqa: E402
 from jaarboek.kassa_claude import is_foto, kassa_problemen, lees_met_claude  # noqa: E402
 from jaarboek.kassalezers import lees_omzet  # noqa: E402
@@ -43,6 +44,7 @@ from jaarboek.opslag import Opslag, OpslagFout  # noqa: E402
 from jaarboek.render import RenderFout, pdf_pagina  # noqa: E402
 from jaarboek.structuur import MAANDEN, fmt  # noqa: E402
 import dossier_ui  # noqa: E402
+import fiscaal_ui  # noqa: E402
 
 KANTOOR_PAD = Path(os.environ.get("JAARBOEK_KANTOOR", KANTOOR_BESTAND))
 CONTAINER = bool(os.environ.get("JAARBOEK_CONTAINER")) or sys.platform.startswith("linux")   # gehost
@@ -704,7 +706,7 @@ def _samenvatting(res) -> dict:
     regels = list(res.uitkomsten.values())
     telling = res.status_telling
     return {"bewezen": sum(1 for u in regels if u.status == "OK"), "regels": len(regels), "fout": telling["FOUT"],
-            "let_op": telling["LET OP"], "bedrijf_in_rapport": res.bedrijf, "datum": res.datum}
+            "let_op": telling["LET OP"], "bedrijf_in_rapport": res.bedrijf, "datum": res.datum, "soort": res.soort}
 
 
 def _bestanden(res) -> dict:
@@ -767,13 +769,19 @@ if OPSLAG is not None:
         "Bedrijf", [0, *_alle], key="jv_bedrijf",
         format_func=lambda i: "Nieuw bedrijf (naam uit het jaarverslag)" if not i else
         _alle[i]["naam"] + (f" · laatste jaarverslag {_alle[i]['laatste_jaar']}" if _alle[i]["laatste_jaar"] else ""))
-    _jaren = sorted({v["boekjaar"] for v in OPSLAG.jaarverslagen(GEBRUIKER.kantoor_id, gekozen_id)}, reverse=True) \
-        if gekozen_id else []
+    _verslagen = OPSLAG.jaarverslagen(GEBRUIKER.kantoor_id, gekozen_id) if gekozen_id else []
+    _jaren = sorted({v["boekjaar"] for v in _verslagen}, reverse=True)
     if _jaren:
         vanaf = b2.selectbox("Doorrollen vanaf", _jaren, key=f"jv_vanaf_{gekozen_id}",
                              help="Het bewaarde jaarverslag van dit jaar is het sjabloon (het definitieve, anders de "
                                   "laatste versie).")
         sjabloon = OPSLAG.sjabloon_voor(GEBRUIKER.kantoor_id, gekozen_id, vanaf + 1)
+
+_bekend = fiscaal_ui.soort_uit_dossier(_verslagen, _alle[gekozen_id]["naam"]) if gekozen_id else None
+soort = st.radio("Soort bedrijf", list(SOORTEN), format_func=SOORTEN.get, horizontal=True, key=f"soort_{gekozen_id}",
+                 index=list(SOORTEN).index(_bekend) if _bekend else None,
+                 help="Bij een bv komt de fiscale positie erbij: de berekening van de vennootschapsbelasting. Een eenmanszaak "
+                      "en een vof betalen die niet; daar geven de eigenaren de winst zelf aan.")
 
 k1, k2, k3 = st.columns([3, 3, 1.4], gap="medium")
 with k1:
@@ -807,7 +815,10 @@ nihil_weg = st.checkbox(
     help="Regels die in alle jaren 0 zijn verdwijnen uit het jaarverslag (een toelichting die helemaal nihil is "
          "verdwijnt in zijn geheel). Wat niet veilig weg kan, blijft staan en komt in het controlerapport.")
 
-klaar = oud is not None and balans is not None and ai is not None
+fiscale_invoer = fiscaal_ui.fiscale_invoer(balans) if soort == "bv" and balans is not None else None
+
+klaar = oud is not None and balans is not None and ai is not None and soort is not None \
+    and (soort != "bv" or fiscale_invoer is not None)
 if st.button("Maak jaarverslag", type="primary", disabled=not klaar, icon=":material/auto_awesome:"):
     st.session_state.pop("resultaat", None)
     st.session_state.pop("resultaat_opslag", None)
@@ -822,7 +833,8 @@ if st.button("Maak jaarverslag", type="primary", disabled=not klaar, icon=":mate
         try:
             st.session_state.resultaat = rol_door(oud_pad, balans_pad, datum, kantoor, ai, map / "uitvoer",
                                                   voortgang=voortgang, instructies=instructies,
-                                                  nihil_weg=nihil_weg)
+                                                  nihil_weg=nihil_weg, soort=soort, fiscale_invoer=fiscale_invoer)
+            st.session_state.resultaat_balans = hashlib.sha256(balans.getvalue()).hexdigest()
             status.update(label="Jaarverslag klaar", state="complete", expanded=False)
         except (DoorrolFout, InvoerFout, RenderFout, AIFout) as e:
             status.update(label="Dat lukte niet", state="error", expanded=False)
@@ -836,9 +848,10 @@ if st.button("Maak jaarverslag", type="primary", disabled=not klaar, icon=":mate
         except OpslagFout as e:
             st.error(f"Bewaren in het dossier lukte niet: {e}", icon=":material/error:")
 if not klaar:
-    ontbreekt = [t for t, ok in (("het oude jaarverslag", oud), ("de nieuwe balans", balans), ("een API-sleutel", ai))
+    ontbreekt = [t for t, ok in (("het soort bedrijf", soort), ("het oude jaarverslag", oud), ("de nieuwe balans", balans), ("een API-sleutel", ai))
                  if not ok]
-    st.caption("Nog nodig: " + ", ".join(ontbreekt) + ".")
+    if ontbreekt:
+        st.caption("Nog nodig: " + ", ".join(ontbreekt) + ".")
 
 
 # --------------------------------------------------------------------------
@@ -864,6 +877,20 @@ if res:
         st.warning(w, icon=":material/warning:")
     if OPSLAG is not None and st.session_state.get("resultaat_opslag"):
         dossier_ui.dossier_regel(OPSLAG, GEBRUIKER, st.session_state.resultaat_opslag)
+
+    # Fiscale invoer gewijzigd na het maken: bijwerken zonder Claude
+    if (res.fiscaal and fiscale_invoer is not None and fiscale_invoer != res.fiscaal.invoer
+            and st.session_state.get("resultaat_balans") == hashlib.sha256(balans.getvalue()).hexdigest()):
+        st.info("De fiscale positie hierboven is gewijzigd en staat nog niet in dit jaarverslag.", icon=":material/info:")
+        if st.button("Fiscale positie bijwerken", icon=":material/sync:"):
+            try:
+                with st.spinner("Jaarverslag bijwerken…"):
+                    st.session_state["voorbeeld_pagina"] = werk_fiscaal_bij(res, fiscale_invoer)
+                    werk_dossier_bij(res)
+            except (RenderFout, OpslagFout) as e:
+                st.error(str(e), icon=":material/error:")
+            else:
+                st.rerun()
 
     if res.kerncijfers:
         m = st.columns(4)
